@@ -332,7 +332,7 @@ impl App {
                     ]
                 };
                 for (i, label) in labels.iter().enumerate() {
-                    lines.push(Line::styled(*label, Style::default().fg(DIM)));
+                    lines.push(Line::styled(*label, Style::default().fg(self.theme.dim)));
                     let value = match i {
                         0 => &dialog.path,
                         1 => &dialog.name,
@@ -356,7 +356,7 @@ impl App {
                                 "歌手 - 歌名"
                             }
                         ),
-                        Style::default().fg(ACCENT),
+                        Style::default().fg(self.theme.accent),
                     ));
                     self.hit(
                         Rect::new(body.x, body.y + 6, body.width, 1),
@@ -368,7 +368,7 @@ impl App {
                             if dialog.focus == 4 { "›" } else { " " },
                             if dialog.offline { "开" } else { "关" }
                         ),
-                        Style::default().fg(ACCENT),
+                        Style::default().fg(self.theme.accent),
                     ));
                     self.hit(
                         Rect::new(body.x, body.y + 7, body.width, 1),
@@ -376,16 +376,19 @@ impl App {
                     );
                     lines.push(Line::styled(
                         "LX v2 / MusicFree / CSV / TXT / JSON / M3U / PLS / JSPF",
-                        Style::default().fg(DIM),
+                        Style::default().fg(self.theme.dim),
                     ));
                 }
                 lines.push(Line::styled(
                     "Tab 切换 · 空格切换选项 · Enter 继续 · Esc 取消",
-                    Style::default().fg(DIM),
+                    Style::default().fg(self.theme.dim),
                 ));
             }
             Stage::Working(text) => {
-                lines.push(Line::styled(text.clone(), Style::default().fg(ACCENT)));
+                lines.push(Line::styled(
+                    text.clone(),
+                    Style::default().fg(self.theme.accent),
+                ));
                 lines.push(Line::raw(
                     "等待当前网络请求结束前即可取消；取消后不会保存半张歌单。",
                 ));
@@ -408,7 +411,11 @@ impl App {
                             list.name,
                             list.entries.len()
                         ),
-                        Style::default().fg(if i == dialog.selected { ACCENT } else { FG }),
+                        Style::default().fg(if i == dialog.selected {
+                            self.theme.accent
+                        } else {
+                            self.theme.fg
+                        }),
                     ));
                     self.hit(
                         Rect::new(body.x, body.y + lines.len() as u16 - 1, body.width, 1),
@@ -420,7 +427,7 @@ impl App {
                 let s = list.summary();
                 lines.push(Line::styled(
                     format!("{}  ·  {}  ·  {} 条", list.name, list.format, s.total),
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(self.theme.accent),
                 ));
                 lines.push(Line::raw(format!(
                     "可播放 {}  未匹配 {}  待确认 {}",
@@ -440,7 +447,7 @@ impl App {
                 {
                     lines.push(Line::styled(
                         format!("#{} {} · {}", i + 1, e.title, e.artist),
-                        Style::default().fg(DIM),
+                        Style::default().fg(self.theme.dim),
                     ));
                 }
                 lines.push(Line::raw(
@@ -454,23 +461,25 @@ impl App {
             }
         }
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().fg(FG)),
+            Paragraph::new(lines).style(Style::default().fg(self.theme.fg)),
             Rect::new(body.x, body.y, body.width, body.height.saturating_sub(2)),
         );
         for (i, value) in fields {
             let focused = dialog.focus == i as u8;
             frame.render_widget(
                 input_paragraph(value, focused, body.width).style(
-                    Style::default()
-                        .fg(FG)
-                        .bg(if focused { SELECTED } else { BG }),
+                    Style::default().fg(self.theme.fg).bg(if focused {
+                        self.theme.selected
+                    } else {
+                        self.theme.bg
+                    }),
                 ),
                 Rect::new(body.x, body.y + i as u16 * 2 + 1, body.width, 1),
             );
         }
         if !dialog.error.is_empty() {
             frame.render_widget(
-                Paragraph::new(dialog.error.clone()).style(Style::default().fg(BAD)),
+                Paragraph::new(dialog.error.clone()).style(Style::default().fg(self.theme.bad)),
                 Rect::new(body.x, body.bottom().saturating_sub(2), body.width, 1),
             );
         }

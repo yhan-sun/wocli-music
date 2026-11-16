@@ -1555,6 +1555,7 @@ mod windows {
             }
             WM_DESTROY => {
                 UnregisterHotKey(hwnd, HOTKEY_PLAY_PAUSE);
+                UnregisterHotKey(hwnd, HOTKEY_NEXT);
                 UnregisterHotKey(hwnd, HOTKEY_PREV);
                 UnregisterHotKey(hwnd, HOTKEY_NEXT);
                 UnregisterHotKey(hwnd, HOTKEY_STOP);

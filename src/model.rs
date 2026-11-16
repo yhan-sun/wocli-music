@@ -90,6 +90,8 @@ pub struct Settings {
     pub lyrics_bar: bool,
     pub lyrics_bar_position: String,
     pub tray: bool,
+    pub theme: String,
+    pub gapless: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -102,11 +104,22 @@ impl Default for Settings {
             lyrics_bar: true,
             lyrics_bar_position: "auto".into(),
             tray: true,
+            theme: "default".into(),
+            gapless: true,
         }
     }
 }
 pub const MODES: [&str; 4] = ["list", "repeat", "single", "shuffle"];
 pub const QUALITIES: [&str; 4] = ["best", "flac", "320k", "128k"];
+pub const THEMES: [&str; 7] = [
+    "default",
+    "transparent",
+    "catppuccin",
+    "tokyo-night",
+    "nord",
+    "gruvbox",
+    "dracula",
+];
 pub fn mode_label(mode: &str) -> &'static str {
     match mode {
         "repeat" => "列表循环",

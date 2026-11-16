@@ -26,13 +26,6 @@ use unicode_width::UnicodeWidthStr;
 
 mod transfer;
 
-const BG: Color = Color::Rgb(17, 25, 20);
-const FG: Color = Color::Rgb(218, 226, 209);
-const DIM: Color = Color::Rgb(135, 156, 128);
-const ACCENT: Color = Color::Rgb(192, 218, 153);
-const PANEL: Color = Color::Rgb(26, 39, 29);
-const SELECTED: Color = Color::Rgb(48, 68, 43);
-const BAD: Color = Color::Rgb(225, 161, 135);
 const HELP_LINES: &[&str] = &[
     "/ 搜索",
     "Enter 播放所选歌曲",
@@ -53,6 +46,7 @@ const HELP_LINES: &[&str] = &[
     "日推 u 管理已排除",
     "a 加入播放队列",
     "m 切换播放方式",
+    "t / T 切换主题 (Theme)",
     "v 展开 / 收起歌词",
     "V 频谱动效",
     "l 刷新歌词",
@@ -122,6 +116,8 @@ enum Action {
     TransferGo,
     TransferField(u8),
     TransferChoose(usize),
+    ThemeMenu,
+    ThemeSelect(String),
 }
 #[derive(Clone)]
 struct Menu {
@@ -224,6 +220,8 @@ struct App {
     boss_entered: Instant,
     transfer_serial: u64,
     transfer_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    theme: crate::theme::Theme,
+    theme_id: String,
     tx: Sender<Request>,
     events: Sender<Message>,
 }
@@ -231,14 +229,28 @@ impl App {
     fn new(paths: Paths, tx: Sender<Request>, events: Sender<Message>) -> Result<Self> {
         let store = Store::open(&paths)?;
         let settings = paths.settings()?;
+        let theme_id = std::env::var("WOCLI_THEME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                if settings.theme.is_empty() {
+                    "default".into()
+                } else {
+                    settings.theme.clone()
+                }
+            });
+        let theme = crate::theme::Theme::from_id(&theme_id);
         let mut app = Self {
             paths,
             store,
+            theme,
+            theme_id: crate::theme::Theme::normalize_id(&theme_id).to_string(),
             state: Status {
                 volume: settings.volume,
                 mode: settings.mode,
                 requested_quality: settings.quality.clone(),
                 default_quality: settings.quality,
+                theme: settings.theme,
                 ..Status::default()
             },
             view: View::Likes,
@@ -439,6 +451,7 @@ impl App {
                         Action::ExportPlaylist(name.clone()),
                     ));
                 }
+                items.push(("切换主题… (T)".into(), Action::ThemeMenu));
                 self.menu("音乐库", String::new(), items);
             }
             Action::Search => {
@@ -563,6 +576,41 @@ impl App {
             }
             Action::Jobs => self.popup = Some(Popup::Jobs(0)),
             Action::Help => self.popup = Some(Popup::Help(0)),
+            Action::ThemeMenu => {
+                let items: Vec<_> = crate::theme::THEMES
+                    .iter()
+                    .map(|def| {
+                        let active = self.theme_id == def.id;
+                        let prefix = if active { "● " } else { "  " };
+                        (
+                            format!("{prefix}{}", def.name),
+                            Action::ThemeSelect(def.id.to_string()),
+                        )
+                    })
+                    .collect();
+                let selected = crate::theme::THEMES
+                    .iter()
+                    .position(|def| def.id == self.theme_id)
+                    .unwrap_or(0);
+                self.popup = Some(Popup::Menu(Menu {
+                    title: "主题选择 (Theme)".into(),
+                    caption: "Enter 应用 · Esc 关闭 · t 快捷键".into(),
+                    items,
+                    selected,
+                }));
+            }
+            Action::ThemeSelect(id) => {
+                self.popup = None;
+                self.theme_id = crate::theme::Theme::normalize_id(&id).to_string();
+                self.theme = crate::theme::Theme::from_id(&self.theme_id);
+                let name = crate::theme::Theme::name_of(&self.theme_id);
+                self.notice(format!("已切换主题：{name}"));
+                if let Ok(mut settings) = self.paths.settings() {
+                    settings.theme = self.theme_id.clone();
+                    let _ = self.paths.save_settings(&settings);
+                }
+                self.send(json!({"op":"config","key":"theme","value":&self.theme_id}));
+            }
             Action::Play(index) => {
                 self.editing = false;
                 if index < self.rows.len() {
@@ -1151,6 +1199,7 @@ impl App {
                 Some(Action::Search)
             }
             KeyCode::Char('?') => Some(Action::Help),
+            KeyCode::Char('t' | 'T') => Some(Action::ThemeMenu),
             KeyCode::Char('v') => Some(Action::Lyrics),
             KeyCode::Char('V') => Some(Action::Visualizer),
             KeyCode::Char('b') => Some(Action::Library),
@@ -1342,6 +1391,13 @@ impl App {
                 if !self.boss_pending {
                     self.boss_mode = state.boss;
                 }
+                if !state.theme.is_empty()
+                    && state.theme != self.theme_id
+                    && std::env::var("WOCLI_THEME").is_err()
+                {
+                    self.theme_id = state.theme.clone();
+                    self.theme = crate::theme::Theme::from_id(&self.theme_id);
+                }
                 self.state = *state;
                 self.reload()?;
             }
@@ -1439,8 +1495,16 @@ impl App {
         frame.render_widget(
             Paragraph::new(label).alignment(Alignment::Center).style(
                 Style::default()
-                    .fg(if primary { BG } else { FG })
-                    .bg(if primary { ACCENT } else { PANEL }),
+                    .fg(if primary {
+                        self.theme.bg
+                    } else {
+                        self.theme.fg
+                    })
+                    .bg(if primary {
+                        self.theme.accent
+                    } else {
+                        self.theme.panel
+                    }),
             ),
             area,
         );
@@ -1529,12 +1593,15 @@ impl App {
             self.draw_camouflage(frame, area);
             return;
         }
-        frame.render_widget(Block::default().style(Style::default().bg(BG).fg(FG)), area);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(self.theme.bg).fg(self.theme.fg)),
+            area,
+        );
         if area.width < 30 || area.height < 16 {
             frame.render_widget(
                 Paragraph::new("请将终端调整为至少 30 列 × 16 行")
                     .wrap(Wrap { trim: true })
-                    .style(Style::default().fg(ACCENT)),
+                    .style(Style::default().fg(self.theme.accent)),
                 area,
             );
             return;
@@ -1554,7 +1621,7 @@ impl App {
         .split(inner);
         let header = rows[0];
         frame.render_widget(
-            Paragraph::new("wocli / music").style(Style::default().fg(ACCENT).bold()),
+            Paragraph::new("wocli / music").style(Style::default().fg(self.theme.accent).bold()),
             header,
         );
         let mut right = header.right();
@@ -1624,6 +1691,17 @@ impl App {
                 Action::Visualizer,
                 self.visualizer,
             );
+            right = right.saturating_sub(1);
+        }
+        if header.width >= 125 {
+            right = right.saturating_sub(10);
+            self.button(
+                frame,
+                Rect::new(right, header.y, 10, 1),
+                "主题 T",
+                Action::ThemeMenu,
+                false,
+            );
         }
         let body = rows[1];
         if self.full_lyrics {
@@ -1667,7 +1745,8 @@ impl App {
                     rows[3]
                 };
                 frame.render_widget(
-                    Paragraph::new(value.as_str()).style(Style::default().fg(ACCENT).bg(BG)),
+                    Paragraph::new(value.as_str())
+                        .style(Style::default().fg(self.theme.accent).bg(self.theme.bg)),
                     area,
                 );
             }
@@ -1693,7 +1772,7 @@ impl App {
     }
     fn draw_nav(&mut self, frame: &mut Frame, area: Rect) {
         frame.render_widget(
-            Paragraph::new("音乐库").style(Style::default().fg(DIM)),
+            Paragraph::new("音乐库").style(Style::default().fg(self.theme.dim)),
             Rect::new(area.x, area.y, area.width, 1),
         );
         self.button(
@@ -1716,8 +1795,16 @@ impl App {
             .map(|(label, view)| {
                 ListItem::new(label.clone()).style(
                     Style::default()
-                        .fg(if *view == self.view { ACCENT } else { DIM })
-                        .bg(if *view == self.view { SELECTED } else { BG }),
+                        .fg(if *view == self.view {
+                            self.theme.accent
+                        } else {
+                            self.theme.dim
+                        })
+                        .bg(if *view == self.view {
+                            self.theme.selected
+                        } else {
+                            self.theme.bg
+                        }),
                 )
             })
             .collect();
@@ -1728,8 +1815,12 @@ impl App {
         frame.render_stateful_widget(
             List::new(items).highlight_style(
                 Style::default()
-                    .fg(if self.nav_focus { FG } else { ACCENT })
-                    .bg(SELECTED),
+                    .fg(if self.nav_focus {
+                        self.theme.fg
+                    } else {
+                        self.theme.accent
+                    })
+                    .bg(self.theme.selected),
             ),
             list,
             &mut state,
@@ -1765,8 +1856,12 @@ impl App {
             frame.render_widget(
                 input_paragraph(format!("/ {}", self.query), self.editing, entry.width).style(
                     Style::default()
-                        .fg(if self.editing { ACCENT } else { FG })
-                        .bg(PANEL),
+                        .fg(if self.editing {
+                            self.theme.accent
+                        } else {
+                            self.theme.fg
+                        })
+                        .bg(self.theme.panel),
                 ),
                 entry,
             );
@@ -1814,7 +1909,7 @@ impl App {
                     String::new()
                 }
             ))
-            .style(Style::default().fg(ACCENT).bold()),
+            .style(Style::default().fg(self.theme.accent).bold()),
             Rect::new(area.x, top, area.width, 1),
         );
         if self.view == View::Daily {
@@ -1833,7 +1928,7 @@ impl App {
             let hint = reason.unwrap_or_else(|| "收藏歌曲或导入歌单后，按 r 在线刷新".into());
             if top < area.bottom() {
                 frame.render_widget(
-                    Paragraph::new(hint).style(Style::default().fg(DIM)),
+                    Paragraph::new(hint).style(Style::default().fg(self.theme.dim)),
                     Rect::new(area.x, top, area.width, 1),
                 );
             }
@@ -1934,7 +2029,7 @@ impl App {
             };
             frame.render_widget(
                 Paragraph::new(message)
-                    .style(Style::default().fg(DIM))
+                    .style(Style::default().fg(self.theme.dim))
                     .wrap(Wrap { trim: true }),
                 tablearea,
             );
@@ -1979,9 +2074,9 @@ impl App {
                 }
                 cells.push(clock(t.duration));
                 Row::new(cells).style(Style::default().fg(if Some(t.id.as_str()) == current {
-                    ACCENT
+                    self.theme.accent
                 } else {
-                    FG
+                    self.theme.fg
                 }))
             })
             .collect();
@@ -2006,8 +2101,14 @@ impl App {
         };
         let table = Table::new(data, widths)
             .column_spacing(1)
-            .header(Row::new(headings).style(Style::default().fg(DIM).bg(PANEL)))
-            .row_highlight_style(Style::default().bg(SELECTED).fg(ACCENT));
+            .header(
+                Row::new(headings).style(Style::default().fg(self.theme.dim).bg(self.theme.panel)),
+            )
+            .row_highlight_style(
+                Style::default()
+                    .bg(self.theme.selected)
+                    .fg(self.theme.accent),
+            );
         if !(self.view == View::Daily && self.rows.is_empty()) {
             frame.render_stateful_widget(table, tablearea, &mut self.table);
         }
@@ -2032,12 +2133,13 @@ impl App {
             let y = area.bottom().saturating_sub(1);
             if !self.search_error.is_empty() {
                 frame.render_widget(
-                    Paragraph::new(self.search_error.clone()).style(Style::default().fg(BAD)),
+                    Paragraph::new(self.search_error.clone())
+                        .style(Style::default().fg(self.theme.bad)),
                     Rect::new(area.x, y, area.width, 1),
                 );
             } else if self.searching {
                 frame.render_widget(
-                    Paragraph::new("搜索中…").style(Style::default().fg(DIM)),
+                    Paragraph::new("搜索中…").style(Style::default().fg(self.theme.dim)),
                     Rect::new(area.x, y, area.width, 1),
                 );
             } else {
@@ -2055,7 +2157,7 @@ impl App {
                         self.total.div_ceil(20).max(1)
                     ))
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(DIM)),
+                    .style(Style::default().fg(self.theme.dim)),
                     Rect::new(area.x + 7, y, 12, 1),
                 );
                 if area.width >= 26 {
@@ -2071,13 +2173,16 @@ impl App {
         }
     }
     fn draw_lyrics(&mut self, frame: &mut Frame, area: Rect, full: bool) {
-        frame.render_widget(Block::default().style(Style::default().bg(PANEL)), area);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(self.theme.panel)),
+            area,
+        );
         let inner = area.inner(Margin::new(2, 1));
         if inner.height < 5 {
             return;
         }
         frame.render_widget(
-            Paragraph::new("歌词").style(Style::default().fg(DIM)),
+            Paragraph::new("歌词").style(Style::default().fg(self.theme.dim)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
         if full {
@@ -2099,11 +2204,12 @@ impl App {
         }
         if let Some(track) = self.state.track.clone() {
             frame.render_widget(
-                Paragraph::new(track.title.clone()).style(Style::default().fg(ACCENT).bold()),
+                Paragraph::new(track.title.clone())
+                    .style(Style::default().fg(self.theme.accent).bold()),
                 Rect::new(inner.x, inner.y + 2, inner.width, 1),
             );
             frame.render_widget(
-                Paragraph::new(track.artist.clone()).style(Style::default().fg(DIM)),
+                Paragraph::new(track.artist.clone()).style(Style::default().fg(self.theme.dim)),
                 Rect::new(inner.x, inner.y + 3, inner.width, 1),
             );
             let content = Rect::new(
@@ -2116,7 +2222,7 @@ impl App {
                 frame.render_widget(
                     Paragraph::new(self.state.error.clone())
                         .wrap(Wrap { trim: true })
-                        .style(Style::default().fg(BAD)),
+                        .style(Style::default().fg(self.theme.bad)),
                     Rect::new(content.x, content.y, content.width, 3.min(content.height)),
                 );
                 if content.height >= 5 {
@@ -2157,7 +2263,7 @@ impl App {
                     frame.render_widget(
                         Paragraph::new(label)
                             .wrap(Wrap { trim: true })
-                            .style(Style::default().fg(DIM)),
+                            .style(Style::default().fg(self.theme.dim)),
                         Rect::new(content.x, content.y, content.width, 3.min(content.height)),
                     );
                     if self.state.lyrics_status != "loading" && content.height >= 5 {
@@ -2185,7 +2291,11 @@ impl App {
                                 .alignment(Alignment::Center)
                                 .style(
                                     Style::default()
-                                        .fg(if Some(i) == index { ACCENT } else { DIM })
+                                        .fg(if Some(i) == index {
+                                            self.theme.accent
+                                        } else {
+                                            self.theme.dim
+                                        })
                                         .add_modifier(if Some(i) == index {
                                             Modifier::BOLD
                                         } else {
@@ -2274,9 +2384,9 @@ impl App {
                 };
                 frame.render_widget(
                     Paragraph::new(text).style(Style::default().fg(if i < 3 {
-                        ACCENT
+                        self.theme.accent
                     } else {
-                        DIM
+                        self.theme.dim
                     })),
                     Rect::new(x, area.y + row, width, 1),
                 );
@@ -2284,7 +2394,7 @@ impl App {
         }
         frame.render_widget(
             Paragraph::new("低频                         高频   ·   V 关闭")
-                .style(Style::default().fg(DIM)),
+                .style(Style::default().fg(self.theme.dim)),
             Rect::new(area.x, area.bottom() - 1, area.width, 1),
         );
     }
@@ -2318,7 +2428,7 @@ impl App {
             title
         };
         frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(ACCENT)),
+            Paragraph::new(title).style(Style::default().fg(self.theme.accent)),
             title_rect,
         );
         if self.state.track.is_some() {
@@ -2328,9 +2438,9 @@ impl App {
             Paragraph::new(status)
                 .alignment(Alignment::Right)
                 .style(Style::default().fg(if self.state.phase == "error" {
-                    BAD
+                    self.theme.bad
                 } else {
-                    DIM
+                    self.theme.dim
                 })),
             Rect::new(
                 area.right().saturating_sub(status_width),
@@ -2392,7 +2502,7 @@ impl App {
             frame.render_widget(
                 Paragraph::new(format!("{}%", self.state.volume))
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(DIM)),
+                    .style(Style::default().fg(self.theme.dim)),
                 Rect::new(x, y, 5, 1),
             );
             x += 5;
@@ -2409,7 +2519,7 @@ impl App {
             .max(self.state.track.as_ref().map(|t| t.duration).unwrap_or(0.));
         let y = area.y + 2;
         frame.render_widget(
-            Paragraph::new(clock(position)).style(Style::default().fg(DIM)),
+            Paragraph::new(clock(position)).style(Style::default().fg(self.theme.dim)),
             Rect::new(area.x, y, 5, 1),
         );
         let suffix = if self.state.phase == "loading" {
@@ -2443,9 +2553,9 @@ impl App {
         let width = tail.width() as u16;
         frame.render_widget(
             Paragraph::new(tail).style(Style::default().fg(if self.state.phase == "error" {
-                BAD
+                self.theme.bad
             } else {
-                DIM
+                self.theme.dim
             })),
             Rect::new(
                 area.right().saturating_sub(width),
@@ -2462,7 +2572,7 @@ impl App {
                 } else {
                     0.
                 })
-                .gauge_style(Style::default().fg(ACCENT).bg(PANEL))
+                .gauge_style(Style::default().fg(self.theme.accent).bg(self.theme.panel))
                 .label(""),
             self.timeline,
         );
@@ -2499,8 +2609,8 @@ impl App {
             Block::default()
                 .title(format!(" {title} "))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(DIM))
-                .style(Style::default().bg(PANEL).fg(FG)),
+                .border_style(Style::default().fg(self.theme.dim))
+                .style(Style::default().bg(self.theme.panel).fg(self.theme.fg)),
             rect,
         );
         let body = rect.inner(Margin::new(2, 1));
@@ -2515,7 +2625,7 @@ impl App {
             Popup::Transfer(dialog) => self.draw_transfer(frame, body, dialog),
             Popup::Menu(menu) => {
                 frame.render_widget(
-                    Paragraph::new(menu.caption).style(Style::default().fg(DIM)),
+                    Paragraph::new(menu.caption).style(Style::default().fg(self.theme.dim)),
                     Rect::new(body.x, body.y, body.width, 1),
                 );
                 let list = Rect::new(
@@ -2531,7 +2641,11 @@ impl App {
                     .collect();
                 let mut state = ListState::default().with_selected(Some(menu.selected));
                 frame.render_stateful_widget(
-                    List::new(items).highlight_style(Style::default().fg(ACCENT).bg(SELECTED)),
+                    List::new(items).highlight_style(
+                        Style::default()
+                            .fg(self.theme.accent)
+                            .bg(self.theme.selected),
+                    ),
                     list,
                     &mut state,
                 );
@@ -2551,7 +2665,7 @@ impl App {
             Popup::Input { value, .. } => {
                 frame.render_widget(
                     input_paragraph(value, true, body.width)
-                        .style(Style::default().fg(ACCENT).bg(BG)),
+                        .style(Style::default().fg(self.theme.accent).bg(self.theme.bg)),
                     Rect::new(body.x, body.y + 1, body.width, 1),
                 );
                 // Mouse and keyboard use the same validation path.
@@ -2575,18 +2689,20 @@ impl App {
             } => {
                 frame.render_widget(
                     Paragraph::new(format!("{} · {}", track.title, track.artist))
-                        .style(Style::default().fg(ACCENT)),
+                        .style(Style::default().fg(self.theme.accent)),
                     Rect::new(body.x, body.y, body.width, 1),
                 );
                 frame.render_widget(
-                    Paragraph::new("目录").style(Style::default().fg(DIM)),
+                    Paragraph::new("目录").style(Style::default().fg(self.theme.dim)),
                     Rect::new(body.x, body.y + 2, body.width, 1),
                 );
                 frame.render_widget(
                     input_paragraph(directory, focus == 0, body.width).style(
-                        Style::default()
-                            .fg(FG)
-                            .bg(if focus == 0 { SELECTED } else { BG }),
+                        Style::default().fg(self.theme.fg).bg(if focus == 0 {
+                            self.theme.selected
+                        } else {
+                            self.theme.bg
+                        }),
                     ),
                     Rect::new(body.x, body.y + 3, body.width, 1),
                 );
@@ -2622,7 +2738,7 @@ impl App {
                     frame.render_widget(
                         Paragraph::new(self.download_error.clone())
                             .wrap(Wrap { trim: true })
-                            .style(Style::default().fg(BAD)),
+                            .style(Style::default().fg(self.theme.bad)),
                         error,
                     );
                 }
@@ -2646,7 +2762,7 @@ impl App {
             Popup::Jobs(index) => {
                 let jobs = self.state.downloads.clone();
                 if jobs.is_empty() {
-                    frame.render_widget(Paragraph::new("暂无下载任务\n\n选中歌曲后，点击“新建 d”或按 d 下载。\n本地歌曲无需重复下载。").wrap(Wrap { trim: true }).style(Style::default().fg(DIM)), Rect::new(body.x, body.y, body.width, body.height.saturating_sub(4)));
+                    frame.render_widget(Paragraph::new("暂无下载任务\n\n选中歌曲后，点击“新建 d”或按 d 下载。\n本地歌曲无需重复下载。").wrap(Wrap { trim: true }).style(Style::default().fg(self.theme.dim)), Rect::new(body.x, body.y, body.width, body.height.saturating_sub(4)));
                 }
                 self.button(
                     frame,
@@ -2679,7 +2795,11 @@ impl App {
                 let mut state = ListState::default().with_selected(Some(index));
                 if !jobs.is_empty() {
                     frame.render_stateful_widget(
-                        List::new(items).highlight_style(Style::default().fg(ACCENT).bg(SELECTED)),
+                        List::new(items).highlight_style(
+                            Style::default()
+                                .fg(self.theme.accent)
+                                .bg(self.theme.selected),
+                        ),
                         list,
                         &mut state,
                     );
@@ -2699,9 +2819,13 @@ impl App {
                         &job.path
                     };
                     frame.render_widget(
-                        Paragraph::new(detail.clone()).style(
-                            Style::default().fg(if job.phase == "error" { BAD } else { DIM }),
-                        ),
+                        Paragraph::new(detail.clone()).style(Style::default().fg(
+                            if job.phase == "error" {
+                                self.theme.bad
+                            } else {
+                                self.theme.dim
+                            },
+                        )),
                         Rect::new(body.x, body.bottom().saturating_sub(3), body.width, 1),
                     );
                     if ["error", "cancelled"].contains(&job.phase.as_str()) {
@@ -2740,11 +2864,12 @@ impl App {
                 frame.render_widget(
                     Paragraph::new(HELP_LINES.join("\n"))
                         .scroll((offset as u16, 0))
-                        .style(Style::default().fg(FG)),
+                        .style(Style::default().fg(self.theme.fg)),
                     Rect::new(body.x, body.y, body.width, visible),
                 );
                 frame.render_widget(
-                    Paragraph::new("↑/↓ 滚动 · Esc 关闭").style(Style::default().fg(DIM)),
+                    Paragraph::new("↑/↓ 滚动 · Esc 关闭")
+                        .style(Style::default().fg(self.theme.dim)),
                     Rect::new(body.x, body.bottom().saturating_sub(1), body.width, 1),
                 );
             }
@@ -4458,6 +4583,47 @@ mod interaction_tests {
             .unwrap();
         assert!(rx.try_recv().is_err());
         assert!(app.boss_mode);
+    }
+
+    #[test]
+    fn theme_selection_menu_and_switching() {
+        let (_root, mut app, _rx) = setup();
+        assert_eq!(app.theme_id, "default");
+        assert_ne!(app.theme.bg, Color::Reset);
+
+        // Press 't' to open theme menu
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(app.popup, Some(Popup::Menu(_))));
+        if let Some(Popup::Menu(menu)) = &app.popup {
+            assert!(menu.title.contains("主题"));
+            assert!(menu
+                .items
+                .iter()
+                .any(|(name, _)| name.contains("Catppuccin")));
+            assert!(menu.items.iter().any(|(name, _)| name.contains("透明")));
+        }
+
+        // Switch to transparent theme
+        app.act(Action::ThemeSelect("transparent".into())).unwrap();
+        assert_eq!(app.theme_id, "transparent");
+        assert_eq!(app.theme.bg, Color::Reset);
+        assert_eq!(app.theme.fg, Color::Reset);
+        assert!(app.toast.as_ref().unwrap().0.contains("透明"));
+
+        // Switch to catppuccin
+        app.act(Action::ThemeSelect("catppuccin".into())).unwrap();
+        assert_eq!(app.theme_id, "catppuccin");
+        assert_eq!(app.theme.bg, Color::Rgb(30, 30, 46));
+
+        // State message updates theme dynamically
+        app.message(Message::State(Box::new(Status {
+            theme: "nord".into(),
+            ..Status::default()
+        })))
+        .unwrap();
+        assert_eq!(app.theme_id, "nord");
+        assert_eq!(app.theme.bg, Color::Rgb(46, 52, 64));
     }
 }
 

@@ -17,6 +17,7 @@ pub mod service;
 pub mod sources;
 pub mod store;
 pub mod stream;
+pub mod theme;
 pub mod tray;
 pub mod tui;
 mod tui_camouflage;

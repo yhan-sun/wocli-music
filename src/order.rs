@@ -33,6 +33,21 @@ impl Shuffle {
         self.cursor = self.history.len() - 1;
         next
     }
+    pub fn peek_next(&self, size: usize, current: usize) -> Option<usize> {
+        if size == 0 {
+            return None;
+        }
+        if self.cursor + 1 < self.history.len() {
+            return Some(self.history[self.cursor + 1]);
+        }
+        if !self.remaining.is_empty() {
+            if size > 1 && self.remaining.last() == Some(&current) {
+                return Some(self.remaining[0]);
+            }
+            return self.remaining.last().copied();
+        }
+        None
+    }
     pub fn previous(&mut self) -> Option<usize> {
         if self.cursor == 0 {
             None
@@ -58,5 +73,25 @@ mod tests {
         assert_eq!(order.previous(), Some(b));
         assert_eq!(order.next(4, b), c);
         assert_ne!(order.next(4, c), c);
+    }
+    #[test]
+    fn shuffle_peek_next_matches_next() {
+        let mut order = Shuffle::default();
+        order.reset(4, 0);
+        let peek_a = order.peek_next(4, 0).unwrap();
+        let a = order.next(4, 0);
+        assert_eq!(peek_a, a);
+
+        let peek_b = order.peek_next(4, a).unwrap();
+        let b = order.next(4, a);
+        assert_eq!(peek_b, b);
+
+        let peek_c = order.peek_next(4, b).unwrap();
+        let c = order.next(4, b);
+        assert_eq!(peek_c, c);
+
+        // Previous and then peek
+        order.previous();
+        assert_eq!(order.peek_next(4, b), Some(c));
     }
 }

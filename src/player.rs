@@ -233,6 +233,7 @@ pub struct Player {
     buffer: Option<Arc<buffered::BufferState>>,
     last_samples_count: u64,
     last_samples_time: Instant,
+    volume: u8,
 }
 impl Default for Player {
     fn default() -> Self {
@@ -251,6 +252,7 @@ impl Default for Player {
             buffer: None,
             last_samples_count: 0,
             last_samples_time: Instant::now(),
+            volume: 100,
         }
     }
 }
@@ -275,6 +277,7 @@ impl Player {
                 stream_device_name: None,
                 last_samples_count: 0,
                 last_samples_time: Instant::now(),
+                volume: 100,
             },
             output,
         )
@@ -282,6 +285,10 @@ impl Player {
     #[cfg(test)]
     pub(crate) fn set_stream_device_name_for_test(&mut self, name: Option<String>) {
         self.stream_device_name = name;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_base_for_test(&mut self, base: f64) {
+        self.base = base;
     }
     pub fn load(&mut self, audio: PreparedAudio, volume: u8, paused: bool) -> Result<()> {
         self.stop();
@@ -314,6 +321,7 @@ impl Player {
         self.started = Instant::now();
         self.paused = paused;
         self.loaded = true;
+        self.volume = volume;
         self.last_samples_count = 0;
         self.last_samples_time = Instant::now();
         Ok(())
@@ -347,9 +355,29 @@ impl Player {
         let position = self.position();
         if let Some(sink) = &self.sink {
             if paused {
-                sink.pause();
+                if self.stream.is_some() && self.volume > 0 && !sink.empty() {
+                    let target_vol = self.volume as f32 / 100.;
+                    for step in (0..=4).rev() {
+                        sink.set_volume(target_vol * (step as f32 / 4.0));
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    sink.pause();
+                    sink.set_volume(target_vol);
+                } else {
+                    sink.pause();
+                }
             } else {
-                sink.play();
+                if self.stream.is_some() && self.volume > 0 {
+                    let target_vol = self.volume as f32 / 100.;
+                    sink.set_volume(0.0);
+                    sink.play();
+                    for step in 1..=4 {
+                        std::thread::sleep(Duration::from_millis(4));
+                        sink.set_volume(target_vol * (step as f32 / 4.0));
+                    }
+                } else {
+                    sink.play();
+                }
             }
         } else {
             self.base = position;
@@ -358,7 +386,8 @@ impl Player {
         self.paused = paused;
         self.last_samples_time = Instant::now();
     }
-    pub fn volume(&self, volume: u8) {
+    pub fn volume(&mut self, volume: u8) {
+        self.volume = volume;
         if let Some(sink) = &self.sink {
             sink.set_volume(volume as f32 / 100.);
         }
@@ -482,6 +511,13 @@ impl Player {
             cancelled.store(true, Ordering::Relaxed);
         }
         if let Some(sink) = self.sink.take() {
+            if self.stream.is_some() && !self.paused && self.volume > 0 && !sink.empty() {
+                let target_vol = self.volume as f32 / 100.;
+                for step in (0..=3).rev() {
+                    sink.set_volume(target_vol * (step as f32 / 3.0));
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
             sink.stop();
         }
         self.loaded = false;
@@ -583,6 +619,7 @@ mod tests {
             cancelled: Some(audio.cancelled),
             last_samples_count: 0,
             last_samples_time: Instant::now(),
+            volume: 100,
         };
         // Consume a hardware-free Sink through the same rodio adapters as real output.
         output.take(80000).for_each(drop);
@@ -833,5 +870,35 @@ mod buffering_regressions {
 
         player.pause(true);
         assert!(!player.is_device_stalled());
+    }
+
+    #[test]
+    fn test_player_volume_and_pause_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.wav");
+        std::fs::write(&path, test_wav(5)).unwrap();
+        let input = AudioInput {
+            path: path.clone(),
+            hint: "wav".into(),
+            stream: None,
+        };
+        let audio = input
+            .prepare(
+                &Track::local(&path).unwrap(),
+                0.,
+                Arc::new(AtomicBool::new(false)),
+                false,
+            )
+            .unwrap();
+        let (mut player, _output) = Player::test_output(audio);
+        assert_eq!(player.volume, 100);
+        player.volume(75);
+        assert_eq!(player.volume, 75);
+        player.pause(true);
+        assert!(player.paused);
+        player.pause(false);
+        assert!(!player.paused);
+        player.stop();
+        assert!(!player.loaded);
     }
 }

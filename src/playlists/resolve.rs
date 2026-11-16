@@ -131,19 +131,20 @@ fn resolve_one(
     }
     entry.resolved = None;
     entry.candidates.clear();
-    if entry.source == "kw" && normalize_id(&entry.id).is_ok() {
-        let target_id = normalize_id(&entry.id).unwrap();
-        let direct = known
-            .iter()
-            .find(|t| t.id == target_id)
-            .cloned()
-            .or_else(|| provider.and_then(|p| p.details(&entry.id).ok()));
-        if let Some(track) = direct {
-            if compatible(&entry, &track) {
-                entry.resolved = Some(track);
-                entry.status = MatchState::Matched;
-                entry.reason = "已核对酷我 ID 与曲目信息".into();
-                return entry;
+    if entry.source == "kw" {
+        if let Ok(target_id) = normalize_id(&entry.id) {
+            let direct = known
+                .iter()
+                .find(|t| t.id == target_id)
+                .cloned()
+                .or_else(|| provider.and_then(|p| p.details(&entry.id).ok()));
+            if let Some(track) = direct {
+                if compatible(&entry, &track) {
+                    entry.resolved = Some(track);
+                    entry.status = MatchState::Matched;
+                    entry.reason = "已核对酷我 ID 与曲目信息".into();
+                    return entry;
+                }
             }
         }
     }
@@ -234,10 +235,12 @@ pub fn resolve(
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::coded("cancelled", "导入已取消，未写入歌单"));
     }
-    let results = results.into_inner().unwrap();
+    let results = results
+        .into_inner()
+        .map_err(|_| Error::new("歌单解析结果锁定异常"))?;
     list.entries = indices
         .into_iter()
-        .map(|n| results[n].clone().unwrap())
+        .filter_map(|n| results.get(n).and_then(|item| item.clone()))
         .collect();
     list.deduplicate();
     Ok(())

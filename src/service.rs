@@ -91,6 +91,22 @@ pub struct Status {
     pub buffered_seconds: f64,
     pub buffer_underruns: u64,
     pub audio_device: String,
+    pub theme: String,
+    pub gapless: bool,
+}
+pub struct PreloadedTrack {
+    pub index: usize,
+    pub quality: String,
+    pub source: String,
+    pub audio_input: AudioInput,
+    pub prepared: PreparedAudio,
+    pub cache: Option<PathBuf>,
+    pub lyrics: Option<String>,
+}
+struct PreloadState {
+    _generation: u64,
+    _index: usize,
+    cancelled: Arc<AtomicBool>,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Queue {
@@ -117,6 +133,7 @@ enum Event {
     JobProgress(String, u64, u64, u64),
     JobPhase(String, u64, String, String),
     JobDone(String, u64, Result<(String, String)>),
+    PreloadReady(u64, usize, Result<PreloadedTrack>),
 }
 struct JobControl {
     cancelled: Arc<AtomicBool>,
@@ -176,6 +193,8 @@ struct Service {
     last_device_check: Instant,
     visualizer_seen: Option<Instant>,
     play_token: Option<String>,
+    preload: Option<PreloadState>,
+    preloaded: Option<PreloadedTrack>,
 }
 impl Service {
     fn new(paths: Paths, tx: Sender<Event>, quit: Arc<AtomicBool>) -> Result<Self> {
@@ -246,6 +265,8 @@ impl Service {
             last_device_check: Instant::now(),
             visualizer_seen: None,
             play_token: None,
+            preload: None,
+            preloaded: None,
         })
     }
     fn current(&self) -> Option<&Track> {
@@ -292,6 +313,8 @@ impl Service {
                 .stream_device_name()
                 .unwrap_or_default()
                 .to_string(),
+            theme: self.settings.theme.clone(),
+            gapless: self.settings.gapless,
             error: self
                 .error
                 .as_ref()
@@ -359,7 +382,18 @@ impl Service {
             },
         )
     }
+    fn cancel_preload(&mut self) {
+        if let Some(state) = self.preload.take() {
+            state.cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(preloaded) = self.preloaded.take() {
+            if let Some(path) = preloaded.cache {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
     fn stop(&mut self) {
+        self.cancel_preload();
         self.cancelled.store(true, Ordering::Relaxed);
         self.lyric_cancelled.store(true, Ordering::Relaxed);
         self.prepare_cancelled.store(true, Ordering::Relaxed);
@@ -639,14 +673,275 @@ impl Service {
         } else {
             (self.index + 1) % self.queue.len()
         };
+        if !previous {
+            if let Some(preloaded) = self.preloaded.take() {
+                if preloaded.index == index {
+                    return self.apply_preloaded(preloaded);
+                }
+                if let Some(path) = preloaded.cache {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
         self.begin(index, self.settings.quality.clone())
+    }
+    fn apply_preloaded(&mut self, preloaded: PreloadedTrack) -> Result<()> {
+        if let Some(old_cache) = self.cache.take() {
+            let _ = fs::remove_file(old_cache);
+        }
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(coord) = self
+            .audio_input
+            .as_ref()
+            .and_then(|input| input.stream.as_ref())
+        {
+            coord.mark_cancelled();
+        }
+        self.cancel_reattach();
+        self.cancel_seek("播放已变化，已取消跳转");
+
+        self.source_failures.clear();
+        self.stream_retries = 0;
+        self.current_source = preloaded.source;
+        self.rejected_sources.clear();
+        self.index = preloaded.index;
+        self.requested_quality = preloaded.quality.clone();
+        self.quality = preloaded.quality;
+        self.received = 0;
+        self.total = 0;
+        self.retry_attempt = 1;
+        self.generation += 1;
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.audio_input = Some(preloaded.audio_input);
+        self.cache = preloaded.cache;
+
+        if let Some(text) = preloaded.lyrics {
+            if let Some(track) = self.current() {
+                let _ = self.store.save_lyric(&track.id, &text);
+            }
+            self.lyric_text = text;
+            self.lyric_lines = lyrics::parse(&self.lyric_text);
+            self.lyric_status = "ready".into();
+            self.lyric_error.clear();
+        } else if let Some(track) = self.current() {
+            self.lyric_text = self.store.lyric(&track.id).unwrap_or_default();
+            self.lyric_lines = lyrics::parse(&self.lyric_text);
+            if self.lyric_lines.is_empty() {
+                self.lyric_text.clear();
+                self.start_lyrics();
+            } else {
+                self.lyric_status = "ready".into();
+                self.lyric_error.clear();
+            }
+        }
+
+        let paused = self.boss || self.pause_after_load;
+        let result = self
+            .player
+            .load(preloaded.prepared, self.settings.volume, paused);
+        self.prepare_cancelled = Arc::new(AtomicBool::new(false));
+        match result {
+            Ok(()) => {
+                if let Some(track) = self.current() {
+                    let _ = self.store.played(track);
+                }
+                self.phase = if paused { "paused" } else { "playing" }.into();
+                self.pause_after_load = false;
+                self.error = None;
+                self.persist()?;
+            }
+            Err(error) => self.playback_failed(error),
+        }
+        Ok(())
+    }
+    fn next_track_index(&self) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if self.settings.mode == "single" {
+            Some(self.index)
+        } else if self.settings.mode == "list" {
+            if self.index + 1 < self.queue.len() {
+                Some(self.index + 1)
+            } else {
+                None
+            }
+        } else if self.settings.mode == "shuffle" {
+            self.shuffle.peek_next(self.queue.len(), self.index)
+        } else {
+            Some((self.index + 1) % self.queue.len())
+        }
+    }
+    fn check_preload(&mut self) {
+        if !self.settings.gapless
+            || self.phase != "playing"
+            || self.player.buffering()
+            || self.preload.is_some()
+            || self.preloaded.is_some()
+        {
+            return;
+        }
+        let pos = self.player.position();
+        let dur = self.player.duration();
+        let remaining = dur - pos;
+        let should_trigger = if dur > 0. {
+            remaining <= 6.0 || (dur < 12.0 && pos >= dur * 0.5)
+        } else {
+            pos >= 15.0
+        };
+        if !should_trigger {
+            return;
+        }
+        let Some(next_idx) = self.next_track_index() else {
+            return;
+        };
+        if next_idx == self.index && self.queue[next_idx].path.is_empty() {
+            return;
+        }
+        self.start_preload(next_idx);
+    }
+    fn start_preload(&mut self, index: usize) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let track = self.queue[index].clone();
+        let quality = self.settings.quality.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let generation = self.generation;
+        self.preload = Some(PreloadState {
+            _generation: generation,
+            _index: index,
+            cancelled: cancelled.clone(),
+        });
+        let null = self.player.null;
+        let direct = self.settings.direct || self.direct_override;
+        let paths_home = self.paths.home.clone();
+        let tx = self.tx.clone();
+        let target = self.paths.home.join("cache-rust").join(format!(
+            "preload-{}-{}-{generation}",
+            std::process::id(),
+            index
+        ));
+        let store_lyric = self.store.lyric(&track.id).ok().filter(|l| !l.is_empty());
+
+        if !self.pool.execute(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = (|| -> Result<PreloadedTrack> {
+                let mut resolved_lyrics = store_lyric;
+                let (input, cache_path, stream_quality, stream_source) = if !track.path.is_empty() {
+                    let path = PathBuf::from(&track.path);
+                    let hint = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    (
+                        AudioInput {
+                            path,
+                            hint,
+                            stream: None,
+                        },
+                        None,
+                        "local".to_string(),
+                        "local".to_string(),
+                    )
+                } else {
+                    let provider = Provider::with_sources(direct, paths_home);
+                    let (source, stream) =
+                        provider.resolve(&track, &quality, cancelled.clone(), &HashSet::new())?;
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(Error::coded("cancelled", "已取消"));
+                    }
+                    if resolved_lyrics.is_none() {
+                        if let Ok(l) = provider.lyrics(&track) {
+                            resolved_lyrics = Some(l);
+                        }
+                    }
+                    let stream_res = if stream.url.starts_with("http://")
+                        || stream.url.starts_with("https://")
+                    {
+                        crate::stream::start_stream_buffered(
+                            provider.agent(),
+                            &stream.url,
+                            stream.size,
+                            track.duration,
+                            target.clone(),
+                            cancelled.clone(),
+                            (|_, _| {}, |_| {}),
+                        )
+                    } else {
+                        Err(Error::new("非 HTTP 流"))
+                    };
+                    let (input, cache_path) = match stream_res {
+                        Ok(stream_handle) => (
+                            AudioInput {
+                                path: stream_handle.cache_path.clone(),
+                                hint: stream.extension.clone(),
+                                stream: Some(stream_handle.coord),
+                            },
+                            Some(stream_handle.cache_path),
+                        ),
+                        Err(_) => {
+                            provider.download(&stream, &target, false, &cancelled, |_, _| {})?;
+                            (
+                                AudioInput {
+                                    path: target.clone(),
+                                    hint: stream.extension.clone(),
+                                    stream: None,
+                                },
+                                Some(target.clone()),
+                            )
+                        }
+                    };
+                    (input, cache_path, stream.quality, source)
+                };
+                if cancelled.load(Ordering::Relaxed) {
+                    if let Some(path) = &cache_path {
+                        let _ = fs::remove_file(path);
+                    }
+                    return Err(Error::coded("cancelled", "已取消"));
+                }
+                let prepared = input.prepare(&track, 0., cancelled.clone(), null)?;
+                Ok(PreloadedTrack {
+                    index,
+                    quality: stream_quality,
+                    source: stream_source,
+                    audio_input: input,
+                    prepared,
+                    cache: cache_path,
+                    lyrics: resolved_lyrics,
+                })
+            })();
+
+            match result {
+                Ok(preloaded) => {
+                    if cancelled.load(Ordering::Relaxed) {
+                        if let Some(path) = preloaded.cache {
+                            let _ = fs::remove_file(path);
+                        }
+                    } else {
+                        let _ = tx.send(Event::PreloadReady(generation, index, Ok(preloaded)));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Event::PreloadReady(generation, index, Err(err)));
+                }
+            }
+        }) {
+            self.preload = None;
+        }
     }
     fn prepare_input(&mut self, input: AudioInput) {
         self.prepare_cancelled.store(true, Ordering::Relaxed);
         self.prepare_cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = self.prepare_cancelled.clone();
         self.audio_input = Some(input.clone());
-        let track = self.current().unwrap().clone();
+        let Some(track) = self.current().cloned() else {
+            self.loading_rejected(Error::new("当前播放列表中没有歌曲"));
+            return;
+        };
         let null = self.player.null;
         let generation = self.generation;
         let tx = self.tx.clone();
@@ -726,7 +1021,10 @@ impl Service {
                 .audio_input
                 .clone()
                 .ok_or_else(|| Error::new("当前没有可跳转的音频"))?;
-            let track = self.current().unwrap().clone();
+            let track = self
+                .current()
+                .cloned()
+                .ok_or_else(|| Error::new("当前没有可跳转的歌曲"))?;
             self.cancel_reattach();
             self.cancel_seek("已取消上一次跳转");
             self.seek_cancelled = Arc::new(AtomicBool::new(false));
@@ -866,6 +1164,7 @@ impl Service {
                 );
             }
         }
+        self.check_preload();
         if self.phase != "playing" || !self.player.finished() {
             return;
         }
@@ -1010,7 +1309,11 @@ impl Service {
         let id = job.id.clone();
         job.phase = "resolving".into();
         let job = job.clone();
-        let control = &self.job_controls[&id];
+        let Some(control) = self.job_controls.get(&id) else {
+            self.jobs[index].phase = "error".into();
+            self.jobs[index].error = "下载任务控制状态丢失".into();
+            return;
+        };
         let serial = control.serial;
         let cancelled = control.cancelled.clone();
         self.job_active = Some((id.clone(), serial));
@@ -1427,6 +1730,32 @@ impl Service {
                             .as_bool()
                             .ok_or_else(|| Error::new("tray 应为 true 或 false"))?
                     }
+                    "theme" => {
+                        let theme = request["value"]
+                            .as_str()
+                            .ok_or_else(|| Error::new("theme 应为字符串"))?;
+                        if !crate::theme::Theme::is_valid(theme) {
+                            return Err(Error::new(
+                                "未知主题，可选：default, transparent, catppuccin, tokyo-night, nord, gruvbox, dracula",
+                            ));
+                        }
+                        settings.theme = crate::theme::Theme::normalize_id(theme).to_string();
+                    }
+                    "gapless" => {
+                        let value = match &request["value"] {
+                            Value::Bool(b) => *b,
+                            Value::String(s) => match s.as_str() {
+                                "true" | "1" | "on" => true,
+                                "false" | "0" | "off" => false,
+                                _ => return Err(Error::new("gapless 应为 true 或 false")),
+                            },
+                            _ => return Err(Error::new("gapless 应为 true 或 false")),
+                        };
+                        settings.gapless = value;
+                        if !value {
+                            self.cancel_preload();
+                        }
+                    }
                     _ => return Err(Error::new("未知配置项")),
                 }
                 if !MODES.contains(&settings.mode.as_str()) {
@@ -1435,6 +1764,10 @@ impl Service {
                 self.paths.save_settings(&settings)?;
                 if settings.mode != self.settings.mode {
                     self.shuffle.reset(self.queue.len(), self.index);
+                }
+                if settings.mode != self.settings.mode || settings.quality != self.settings.quality
+                {
+                    self.cancel_preload();
                 }
                 self.player.volume(settings.volume);
                 self.settings = settings;
@@ -1458,10 +1791,12 @@ impl Service {
                 } else {
                     self.queue.extend(tracks);
                 }
+                self.cancel_preload();
                 self.shuffle.reset(self.queue.len(), self.index);
                 self.persist()?;
             }
             "queue_remove" => {
+                self.cancel_preload();
                 let index = request["index"]
                     .as_u64()
                     .ok_or_else(|| Error::new("队列序号无效"))?
@@ -1531,7 +1866,10 @@ impl Service {
                     return Err(Error::new("最多同时保留 10 项未完成下载"));
                 }
                 let job = &mut self.jobs[index];
-                let control = self.job_controls.get_mut(id).unwrap();
+                let control = self
+                    .job_controls
+                    .get_mut(id)
+                    .ok_or_else(|| Error::new("下载任务状态已过期或丢失"))?;
                 if op == "download_cancel" {
                     if job.phase == "queued" {
                         control.cancelled.store(true, Ordering::Relaxed);
@@ -1912,6 +2250,25 @@ impl Service {
                 }
                 self.prune_download_history();
                 self.kick_download();
+            }
+            Event::PreloadReady(generation, _index, result) => {
+                if generation != self.generation {
+                    if let Ok(preloaded) = result {
+                        if let Some(path) = preloaded.cache {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    return;
+                }
+                self.preload = None;
+                if let Ok(preloaded) = result {
+                    if let Some(old) = self.preloaded.take() {
+                        if let Some(path) = old.cache {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    self.preloaded = Some(preloaded);
+                }
             }
         }
     }
@@ -3372,5 +3729,100 @@ mod playback_tests {
         h.service.reattach_player(false).unwrap();
         h.pump("playing");
         assert_eq!(h.service.phase, "playing");
+    }
+
+    #[test]
+    fn gapless_config_toggle_and_cancel_preload() {
+        let mut h = Harness::new("list");
+        assert!(h.service.settings.gapless);
+        assert!(h.service.status().gapless);
+
+        let res = h
+            .service
+            .dispatch(json!({"op":"config", "key":"gapless", "value":false}))
+            .unwrap();
+        assert_eq!(res["gapless"], false);
+        assert!(!h.service.settings.gapless);
+        assert!(!h.service.status().gapless);
+
+        let res = h
+            .service
+            .dispatch(json!({"op":"config", "key":"gapless", "value":true}))
+            .unwrap();
+        assert_eq!(res["gapless"], true);
+        assert!(h.service.settings.gapless);
+        assert!(h.service.status().gapless);
+    }
+
+    #[test]
+    fn gapless_preloads_next_track_and_seamless_handoff() {
+        let mut h = Harness::new("list");
+        let tracks = vec![h.track("gapless-1", true), h.track("gapless-2", true)];
+        h.service
+            .dispatch(json!({"op":"play", "tracks":tracks}))
+            .unwrap();
+        h.pump("playing");
+        assert_eq!(h.service.index, 0);
+        assert_eq!(h.service.phase, "playing");
+
+        // Advance simulated position to near end (remaining <= 4 seconds)
+        h.service.player.set_base_for_test(27.0);
+        assert!(h.service.player.duration() - h.service.player.position() <= 6.0);
+
+        h.service.tick();
+
+        // Wait for preload worker to finish and deliver PreloadReady
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while h.service.preloaded.is_none() {
+            assert!(Instant::now() < deadline, "preload timed out");
+            if let Ok(event) = h.rx.recv_timeout(Duration::from_millis(20)) {
+                h.service.event(event);
+            }
+            h.service.tick();
+        }
+        assert_eq!(h.service.preloaded.as_ref().unwrap().index, 1);
+
+        // Advance to end so player.finished() is true
+        h.service.player.set_base_for_test(30.0);
+        assert!(h.service.player.finished());
+
+        // Tick triggers advance(false, true) which applies preloaded track seamlessly
+        h.service.tick();
+
+        assert_eq!(h.service.index, 1);
+        assert_eq!(h.service.phase, "playing");
+        assert_eq!(h.service.current_source, "local");
+        assert!(h.service.preloaded.is_none());
+    }
+
+    #[test]
+    fn empty_queue_prepare_input_and_seek_do_not_panic() {
+        let mut h = Harness::new("list");
+        h.service.queue.clear();
+        h.service.index = 0;
+
+        let input = AudioInput {
+            path: PathBuf::from("dummy.wav"),
+            hint: "wav".into(),
+            stream: None,
+        };
+        // Calling prepare_input with empty queue should report error, not panic
+        h.service.prepare_input(input);
+        assert_eq!(h.service.phase, "error");
+
+        // Seeking with empty queue should return error cleanly, not panic
+        let seek_res = h
+            .service
+            .dispatch(json!({"op":"seek", "value": 5.0, "relative": false}));
+        assert!(seek_res.is_err());
+    }
+
+    #[test]
+    fn download_cancel_with_missing_control_returns_error_without_panic() {
+        let mut h = Harness::new("list");
+        let res = h
+            .service
+            .dispatch(json!({"op":"download_cancel", "id":"non-existent-id"}));
+        assert!(res.is_err());
     }
 }

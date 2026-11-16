@@ -262,6 +262,17 @@ fn rejects_invalid_config_and_audio_without_silent_success() {
     let app = App::new();
     assert!(!app.cmd(&["config", "volume", "101"]).status.success());
     assert!(!app.cmd(&["mode", "wrong"]).status.success());
+    assert!(!app
+        .cmd(&["config", "theme", "invalid-theme"])
+        .status
+        .success());
+    assert!(app.cmd(&["config", "theme", "catppuccin"]).status.success());
+    assert_eq!(app.cli(&["config", "theme"])["theme"], "catppuccin");
+    assert!(app
+        .cmd(&["config", "theme", "transparent"])
+        .status
+        .success());
+    assert_eq!(app.cli(&["config", "theme"])["theme"], "transparent");
     let bad = app.root.path().join("broken.mp3");
     fs::write(&bad, b"not music").unwrap();
     let output = app.cmd(&["play", bad.to_str().unwrap(), "--json"]);
@@ -407,4 +418,14 @@ fn boss_cli_repeated_on_restores_only_previous_playback_and_reports_tray_require
         .as_str()
         .unwrap()
         .contains("wocli tray start"));
+}
+
+#[test]
+fn gapless_cli_configuration_and_persistence() {
+    let app = App::new();
+    assert_eq!(app.cli(&["config"])["gapless"], true);
+    assert_eq!(app.cli(&["config", "gapless", "false"])["gapless"], false);
+    assert_eq!(app.cli(&["config"])["gapless"], false);
+    assert_eq!(app.cli(&["config", "gapless", "true"])["gapless"], true);
+    assert_eq!(app.cli(&["config"])["gapless"], true);
 }

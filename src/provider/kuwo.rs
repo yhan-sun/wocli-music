@@ -269,13 +269,18 @@ impl KuwoProvider {
             ],
         );
         let result = self.json(&address, &[], Duration::from_secs(12))?;
-        let tracks = result["abslist"]
+        let abslist = result["abslist"]
             .as_array()
-            .ok_or_else(|| Error::new("搜索接口未返回歌曲列表"))?
+            .ok_or_else(|| Error::new("搜索接口未返回歌曲列表"))?;
+        let tracks: Vec<Track> = abslist
             .iter()
-            .map(Self::track)
-            .collect::<Result<_>>()?;
-        Ok((number(&result["TOTAL"]) as usize, tracks))
+            .filter_map(|item| Self::track(item).ok())
+            .collect();
+        let total = number(&result["TOTAL"]) as usize;
+        if tracks.is_empty() && total > 0 && !abslist.is_empty() {
+            return Err(Error::new("搜索结果格式解析失败"));
+        }
+        Ok((total, tracks))
     }
     pub fn details(&self, id: &str) -> Result<Track> {
         let id = normalize_id(id)?;

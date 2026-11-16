@@ -114,8 +114,9 @@ impl Paths {
             || !MODES.contains(&settings.mode.as_str())
             || !QUALITIES.contains(&settings.quality.as_str())
             || settings.lyric_offset.unsigned_abs() > 60_000
+            || (!settings.theme.is_empty() && !crate::theme::Theme::is_valid(&settings.theme))
         {
-            return Err(Error::new("音量、播放方式、音质或歌词偏移无效"));
+            return Err(Error::new("音量、播放方式、音质、主题或歌词偏移无效"));
         }
         Ok(())
     }
@@ -152,7 +153,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS lyrics (id TEXT PRIMARY KEY,text TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_imports (name TEXT PRIMARY KEY,data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS playlist_backups (id INTEGER PRIMARY KEY,name TEXT NOT NULL,data TEXT NOT NULL,created REAL NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS playlist_backups (id INTEGER PRIMARY KEY,name TEXT NOT NULL,data TEXT NOT NULL,created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_history_id_played ON history(id, played);
+            CREATE INDEX IF NOT EXISTS idx_favorites_added ON favorites(added);
+            CREATE INDEX IF NOT EXISTS idx_members_name_position ON members(name, position);")?;
         Ok(Self { db })
     }
     pub fn remember(&self, tracks: &[Track]) -> Result<()> {

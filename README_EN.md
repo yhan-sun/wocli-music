@@ -91,6 +91,7 @@ Choose **退出播放器 (Quit player)** in the tray menu to stop playback and d
 ### 1. Interactive Terminal UI & Floating Lyrics (TUI)
 - Keyboard shortcuts (Vim keys `j`/`k`/`g`/`G`, `/` search) and full mouse support (seeking, clicking).
 - Press <kbd>v</kbd> to enter full-screen synchronized lyrics.
+- **Gapless Playback & Soft Volume Transitions**: Intelligently preloads upcoming tracks and lyrics in the background for zero-pause track switching; micro-fades audio on pause, resume, seek, and skip to eliminate DAC transient pops. Configurable via `wocli config gapless true/false`.
 - Manage local lossless audio and millions of online tracks in one place; press <kbd>d</kbd> for background downloading.
 
 ### 2. Boss Mode: Fictional Engineering Workspace
@@ -139,7 +140,8 @@ Connect to Claude Desktop, Cursor, or OpenCode via local standard stdio, without
 | <kbd>[</kbd> / <kbd>]</kbd> | Previous / Next track | <kbd>←</kbd> / <kbd>→</kbd> | Seek -5s / +5s |
 | <kbd>v</kbd> | Fullscreen lyrics | <kbd>Shift</kbd>+<kbd>B</kbd> | Boss mode (Camouflage) |
 | <kbd>f</kbd> | Like / Favorite | <kbd>d</kbd> | Download track |
-| <kbd>m</kbd> | Toggle loop mode | <kbd>q</kbd> | Exit UI (playback persists) |
+| <kbd>m</kbd> | Toggle loop mode | <kbd>t</kbd> / <kbd>T</kbd> | Switch theme (transparent/presets) |
+| <kbd>q</kbd> | Exit UI (playback persists) | <kbd>?</kbd> | Help menu |
 
 ### Common CLI Commands
 
@@ -148,6 +150,8 @@ wocli play 'Song Name'         # Search & play
 wocli play ~/Music/song.flac   # Play local file
 wocli next / wocli prev        # Skip tracks
 wocli volume 60                # Adjust volume (0-100)
+wocli config theme catppuccin  # Switch theme (transparent/catppuccin/tokyo-night/nord/gruvbox/dracula/default)
+wocli config gapless true      # Enable gapless playback with background preloading
 wocli status --json            # Inspect playback status
 wocli boss                     # Toggle boss stealth mode
 wocli playlist list            # List playlists

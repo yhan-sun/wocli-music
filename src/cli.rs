@@ -42,12 +42,13 @@ pub const HELP: &str = "wocli — 原生终端音乐播放器
   source list|add|show|enable|disable|prefer|remove|test  音源管理
   help [命令] | thelp [命令]         分项帮助（keys 查看快捷键）
   mcp [serve|prompt|config|tools]         MCP 服务、AI 接入提示词及配置
-  config [配置项 值]                 quality / volume / mode / direct / lyric_offset / lyrics_bar / tray
+  config [配置项 值]                 quality / volume / mode / direct / lyric_offset / lyrics_bar / tray / theme / gapless
   update [--check] [--force]         检查或安装最新稳定版
   doctor | daemon start|stop|status [--tray]  诊断及后台服务
 
 环境变量：
   WOCLI_HOME         数据与配置目录（默认 ~/.config/wocli-music）
+  WOCLI_THEME        界面主题（default / transparent / catppuccin / tokyo-night / nord / gruvbox / dracula）
   WOCLI_RUNTIME_DIR  运行时 socket 目录（默认 /tmp/wocli-rust-{uid}-{hash}）
   WOCLI_DOWNLOAD_DIR 默认下载目录（默认 ~/Music/wocli 或 downloads）
   WOCLI_AUDIO_OUTPUT 音频输出（设为 null 可在无音频设备环境静音运行）
@@ -1148,9 +1149,15 @@ pub fn run(raw: Vec<String>) -> Result<()> {
                     "volume" | "lyric_offset" => {
                         json!(raw.parse::<i64>().map_err(|_| Error::new("配置应为整数"))?)
                     }
-                    "direct" | "lyrics_bar" | "tray" => json!(raw
+                    "direct" | "lyrics_bar" | "tray" | "gapless" => json!(raw
                         .parse::<bool>()
                         .map_err(|_| Error::new(format!("{key} 应为 true 或 false")))?),
+                    "theme" => {
+                        if !crate::theme::Theme::is_valid(raw) {
+                            return Err(Error::new("未知主题，可选：default, transparent, catppuccin, tokyo-night, nord, gruvbox, dracula"));
+                        }
+                        json!(crate::theme::Theme::normalize_id(raw))
+                    }
                     _ => json!(raw),
                 };
                 if ipc::request(&paths, json!({"op":"status"}), false)?.is_some() {
