@@ -174,6 +174,7 @@ struct Request {
 struct App {
     paths: Paths,
     store: Store,
+    library_version: (i64, u64),
     state: Status,
     view: View,
     before_search: View,
@@ -186,6 +187,7 @@ struct App {
     liked: HashSet<String>,
     nav_focus: bool,
     sidebar_visible: bool,
+    undersized: bool,
     query: String,
     search_query: String,
     editing: bool,
@@ -245,6 +247,7 @@ impl App {
             store,
             theme,
             theme_id: crate::theme::Theme::normalize_id(&theme_id).to_string(),
+            library_version: (0, 0),
             state: Status {
                 volume: settings.volume,
                 mode: settings.mode,
@@ -264,6 +267,7 @@ impl App {
             liked: HashSet::new(),
             nav_focus: false,
             sidebar_visible: false,
+            undersized: false,
             query: String::new(),
             search_query: String::new(),
             editing: false,
@@ -312,7 +316,17 @@ impl App {
         app.reload()?;
         Ok(app)
     }
+    fn library_version(&self) -> Result<(i64, u64)> {
+        // data_version observes other connections, total_changes observes ours.
+        Ok((
+            self.store
+                .db
+                .query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            self.store.db.total_changes(),
+        ))
+    }
     fn reload(&mut self) -> Result<()> {
+        self.library_version = self.library_version()?;
         let selected_id = self.rows.get(self.selected).map(|t| t.id.clone());
         self.pending_entries = if let View::Folder(name) = &self.view {
             self.store.db.query_row("SELECT COUNT(*) FROM playlist_imports p,json_each(p.data,'$.entries') e WHERE p.name=? AND json_extract(e.value,'$.status')!='matched' AND COALESCE(json_extract(e.value,'$.duplicate'),0)=0", [name], |r|r.get(0))?
@@ -336,7 +350,13 @@ impl App {
             View::Folder(name) => self.store.folder(name).unwrap_or_default(),
             View::Search => self.search_rows.clone(),
         };
-        if let Some(index) = selected_id.and_then(|id| self.rows.iter().position(|t| t.id == id)) {
+        if let Some(index) = selected_id.and_then(|id| {
+            if self.rows.get(self.selected).is_some_and(|t| t.id == id) {
+                Some(self.selected)
+            } else {
+                self.rows.iter().position(|t| t.id == id)
+            }
+        }) {
             self.selected = index;
         }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
@@ -1023,6 +1043,15 @@ impl App {
             self.act(Action::Boss)?;
             return Ok(false);
         }
+        if self.undersized {
+            match key.code {
+                KeyCode::Char('q') if !self.editing && self.popup.is_none() => return Ok(true),
+                KeyCode::Media(MediaKeyCode::Pause) => self.send(json!({"op":"pause"})),
+                KeyCode::Media(MediaKeyCode::Stop) => self.send(json!({"op":"stop"})),
+                _ => {}
+            }
+            return Ok(false);
+        }
         if let KeyCode::Media(media) = key.code {
             // Hardware controls must not discard a half-written search or dialog.
             let popup = self.popup.clone();
@@ -1398,8 +1427,12 @@ impl App {
                     self.theme_id = state.theme.clone();
                     self.theme = crate::theme::Theme::from_id(&self.theme_id);
                 }
+                let refresh = self.library_version != self.library_version()?
+                    || (self.view == View::Queue && self.rows != state.queue);
                 self.state = *state;
-                self.reload()?;
+                if refresh {
+                    self.reload()?;
+                }
             }
             Message::Boss(serial, result) => {
                 if serial == self.boss_serial {
@@ -1511,7 +1544,7 @@ impl App {
         self.hit(area, action);
     }
     fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) -> Result<()> {
-        if self.boss_mode {
+        if self.boss_mode || self.undersized {
             return Ok(());
         }
         match kind {
@@ -1583,9 +1616,14 @@ impl App {
         self.nav_area = Rect::default();
         self.list_area = Rect::default();
         self.popup_area = Rect::default();
+        self.undersized = area.width < 30 || area.height < 16;
+        if self.undersized {
+            self.seek = None;
+            self.last_click = None;
+        }
         self.sidebar_visible =
             !self.full_lyrics && area.width.saturating_sub(4) >= 70 && area.height >= 16;
-        if !self.sidebar_visible {
+        if !self.sidebar_visible && !self.undersized {
             self.nav_focus = false;
         }
         self.timeline = Rect::default();
@@ -1597,9 +1635,9 @@ impl App {
             Block::default().style(Style::default().bg(self.theme.bg).fg(self.theme.fg)),
             area,
         );
-        if area.width < 30 || area.height < 16 {
+        if self.undersized {
             frame.render_widget(
-                Paragraph::new("请将终端调整为至少 30 列 × 16 行")
+                Paragraph::new("请将终端调整为至少 30 列 × 16 行\nCtrl+Q 退出 · F12 老板键")
                     .wrap(Wrap { trim: true })
                     .style(Style::default().fg(self.theme.accent)),
                 area,
@@ -2039,12 +2077,27 @@ impl App {
         // song's full metadata remains available in the song menu.
         let show_artist = tablearea.width >= 40;
         let current = self.state.track.as_ref().map(|t| t.id.as_str());
+        let visible = usize::from(tablearea.height.saturating_sub(1)).max(1);
+        let offset = self
+            .table
+            .offset()
+            .min(self.selected)
+            .min(self.rows.len().saturating_sub(visible))
+            .max((self.selected + 1).saturating_sub(visible));
+        *self.table.offset_mut() = offset;
         let data: Vec<Row> = self
             .rows
             .iter()
             .enumerate()
+            .skip(offset)
+            .take(visible)
             .map(|(i, t)| {
-                let marker = if Some(t.id.as_str()) == current {
+                let playing = if self.view == View::Queue {
+                    current.is_some() && i == self.state.index
+                } else {
+                    Some(t.id.as_str()) == current
+                };
+                let marker = if playing {
                     "▶".into()
                 } else {
                     format!(
@@ -2073,7 +2126,7 @@ impl App {
                     cells.push(t.artist.clone());
                 }
                 cells.push(clock(t.duration));
-                Row::new(cells).style(Style::default().fg(if Some(t.id.as_str()) == current {
+                Row::new(cells).style(Style::default().fg(if playing {
                     self.theme.accent
                 } else {
                     self.theme.fg
@@ -2110,7 +2163,9 @@ impl App {
                     .fg(self.theme.accent),
             );
         if !(self.view == View::Daily && self.rows.is_empty()) {
-            frame.render_stateful_widget(table, tablearea, &mut self.table);
+            let mut page = TableState::default();
+            page.select((!self.rows.is_empty()).then_some(self.selected - offset));
+            frame.render_stateful_widget(table, tablearea, &mut page);
         }
         let offset = self.table.offset();
         for i in offset
@@ -2208,15 +2263,21 @@ impl App {
                     .style(Style::default().fg(self.theme.accent).bold()),
                 Rect::new(inner.x, inner.y + 2, inner.width, 1),
             );
-            frame.render_widget(
-                Paragraph::new(track.artist.clone()).style(Style::default().fg(self.theme.dim)),
-                Rect::new(inner.x, inner.y + 3, inner.width, 1),
-            );
+            if inner.height >= 8 {
+                frame.render_widget(
+                    Paragraph::new(track.artist.clone()).style(Style::default().fg(self.theme.dim)),
+                    Rect::new(inner.x, inner.y + 3, inner.width, 1),
+                );
+            }
             let content = Rect::new(
                 inner.x,
-                inner.y + 5,
+                inner.y + if inner.height < 8 { 3 } else { 5 },
                 inner.width,
-                inner.height.saturating_sub(7),
+                if inner.height < 8 {
+                    inner.height - 4
+                } else {
+                    inner.height - 7
+                },
             );
             if self.state.phase == "error" {
                 frame.render_widget(
@@ -3041,7 +3102,7 @@ pub fn run(paths: Paths) -> Result<()> {
                     app.key(key).map(|v| quit = v)
                 }
                 Event::Mouse(mouse) => app.mouse(mouse.kind, mouse.column, mouse.row),
-                Event::Paste(text) if !app.boss_mode => {
+                Event::Paste(text) if !app.boss_mode && !app.undersized => {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     match &mut app.popup {
                         Some(Popup::Input { value, .. }) => value.push_str(&clean),
@@ -3491,6 +3552,43 @@ mod interaction_tests {
         assert_eq!(app.serial, 7);
     }
 
+    #[test]
+    fn undersized_terminal_freezes_invisible_actions_and_cancels_drag() {
+        let (_root, mut app, rx) = setup();
+        let track = Track {
+            id: "1".into(),
+            ..Track::default()
+        };
+        app.store.favorite(&track).unwrap();
+        app.reload().unwrap();
+        app.seek = Some(("1".into(), 180., 30.));
+        for (w, h) in [(26, 10), (29, 24), (100, 15)] {
+            draw_terminal(&mut app, w, h);
+            for code in [
+                KeyCode::Delete,
+                KeyCode::Backspace,
+                KeyCode::Enter,
+                KeyCode::Char('d'),
+            ] {
+                app.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+            }
+            app.mouse(MouseEventKind::Up(event::MouseButton::Left), 2, 3)
+                .unwrap();
+            assert!(app.popup.is_none() && app.seek.is_none());
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.store.favorites().unwrap(), std::slice::from_ref(&track));
+        }
+        app.act(Action::NewFolder(None)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            .unwrap();
+        app.mouse(MouseEventKind::Down(event::MouseButton::Left), 0, 0)
+            .unwrap();
+        assert!(matches!(&app.popup, Some(Popup::Input{value, ..}) if value.is_empty()));
+        draw_terminal(&mut app, 80, 24);
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(&app.popup, Some(Popup::Input{value, ..}) if value=="a"));
+    }
     #[test]
     fn lyrics_view_cannot_delete_a_song_from_the_hidden_list() {
         let (_root, mut app, _rx) = setup();
@@ -4051,6 +4149,55 @@ mod interaction_tests {
         click(&mut app, transport_close.rect);
         assert!(!app.full_lyrics);
     }
+    #[test]
+    fn repeated_queue_selection_and_compact_lyrics() {
+        let (_root, mut app, _rx) = setup();
+        let a = Track {
+            id: "a".into(),
+            title: "Track".into(),
+            ..Default::default()
+        };
+        app.state.queue = vec![a.clone(), Track::default(), a.clone()];
+        app.state.track = Some(a);
+        app.state.index = 2;
+        app.navigate(View::Queue).unwrap();
+        app.selected = 2;
+        app.reload().unwrap();
+        assert_eq!(app.selected, 2);
+        app.full_lyrics = true;
+        app.state.lyrics = "[00:00.00]UniqueLine".into();
+        for (w, h) in [(30, 16), (80, 24), (120, 32)] {
+            let content = screen(&draw_terminal(&mut app, w, h));
+            assert!(content.contains("UniqueLine"), "{content}");
+        }
+    }
+
+    #[test]
+    fn long_queue_keeps_absolute_mouse_targets() {
+        let (_root, mut app, _rx) = setup();
+        app.state.queue = (0..10000)
+            .map(|i| Track {
+                id: i.to_string(),
+                title: format!("Item{i}"),
+                ..Default::default()
+            })
+            .collect();
+        app.navigate(View::Queue).unwrap();
+        app.selected = 9999;
+        for (w, h) in [(80, 24), (120, 32), (30, 16)] {
+            assert!(screen(&draw_terminal(&mut app, w, h)).contains("Item9999"));
+            let hit = app
+                .hits
+                .iter()
+                .find(|hit| matches!(hit.action, Action::Select(9998)))
+                .unwrap()
+                .rect;
+            click(&mut app, hit);
+            assert_eq!(app.selected, 9998);
+            app.selected = 9999;
+        }
+    }
+
     fn draw_terminal(
         app: &mut App,
         w: u16,

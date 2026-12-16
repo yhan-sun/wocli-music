@@ -44,7 +44,8 @@ pub const HELP: &str = "wocli — 原生终端音乐播放器
   mcp [serve|prompt|config|tools]         MCP 服务、AI 接入提示词及配置
   config [配置项 值]                 quality / volume / mode / direct / lyric_offset / lyrics_bar / tray / theme / gapless
   update [--check] [--force]         检查或安装最新稳定版
-  doctor | daemon start|stop|status [--tray]  诊断及后台服务
+  doctor [--share]                  环境诊断，分享时加 --share 隐藏本机路径
+  daemon start|stop|status [--tray]  后台服务
 
 环境变量：
   WOCLI_HOME         数据与配置目录（默认 ~/.config/wocli-music）
@@ -92,13 +93,20 @@ impl Args {
             ]
             .contains(&value.as_str())
             {
-                args.values.insert(
-                    value.clone(),
-                    iter.next()
-                        .ok_or_else(|| Error::new(format!("{value} 缺少参数")))?,
-                );
+                let argument = iter
+                    .next()
+                    .ok_or_else(|| Error::new(format!("{value} 缺少参数")))?;
+                // A missing value must never consume a safety flag.
+                if matches!(argument.as_str(), "--dry-run" | "--share") {
+                    return Err(Error::coded(
+                        "invalid_arguments",
+                        format!("{value} 缺少参数，不能将 {argument} 作为参数值"),
+                    ));
+                }
+                args.values.insert(value, argument);
             } else if [
                 "--json",
+                "--local",
                 "--direct",
                 "--force",
                 "--lyrics",
@@ -112,6 +120,7 @@ impl Args {
                 "--check",
                 "--read-only",
                 "--dry-run",
+                "--share",
                 "--offline",
             ]
             .contains(&value.as_str())
@@ -122,6 +131,22 @@ impl Args {
             } else {
                 args.pos.push(value);
             }
+        }
+        let command = args.pos.first().map(String::as_str);
+        if args.flag("--dry-run")
+            && !(command == Some("playlist")
+                && matches!(
+                    args.pos.get(1).map(String::as_str),
+                    Some("import" | "resolve")
+                ))
+        {
+            return Err(Error::coded(
+                "invalid_arguments",
+                "--dry-run 仅支持 playlist import 和 playlist resolve，操作已取消",
+            ));
+        }
+        if args.flag("--share") && command != Some("doctor") {
+            return Err(Error::coded("invalid_arguments", "--share 仅支持 doctor"));
         }
         Ok(args)
     }
@@ -186,6 +211,10 @@ fn choose(args: &Args, start: usize, store: &Store, provider: &Provider) -> Resu
     let path = expand_path(&keyword);
     if path.is_file() {
         let track = Track::local(&path)?;
+        let track = store
+            .track(&track.id)?
+            .filter(|saved| saved.path == track.path)
+            .unwrap_or(track);
         store.remember(std::slice::from_ref(&track))?;
         return Ok(track);
     }
@@ -362,6 +391,54 @@ fn source_command(paths: &Paths, args: &Args) -> Result<()> {
     }
     Ok(())
 }
+// Diagnostic output is often pasted into support requests. Do not collect
+// proxy values (including internal host lists) or echo IPC error details.
+fn doctor(paths: &Paths, share: bool) -> Value {
+    let mut active_env = serde_json::Map::new();
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        let configured = [key, &key.to_ascii_lowercase()]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+        active_env.insert(key.into(), json!(configured));
+    }
+    for key in [
+        "WOCLI_HOME",
+        "WOCLI_RUNTIME_DIR",
+        "WOCLI_DOWNLOAD_DIR",
+        "WOCLI_AUDIO_OUTPUT",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            active_env.insert(
+                key.into(),
+                if share {
+                    json!(!v.is_empty())
+                } else {
+                    json!(v)
+                },
+            );
+        }
+    }
+    let running = ipc::request(paths, json!({"op":"status"}), false)
+        .ok()
+        .map(|s| s.is_some());
+    let mut value = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "engine": "rodio/symphonia",
+        "runtime": "native",
+        "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "env": active_env,
+        "service_running": running,
+        "settings_valid": paths.settings().is_ok(),
+    });
+    if !share {
+        value["home"] = json!(paths.home);
+        value["runtime_dir"] = json!(paths.runtime);
+        value["socket"] = json!(paths.socket());
+    }
+    value
+}
+
 pub fn run(raw: Vec<String>) -> Result<()> {
     let args = Args::parse(raw)?;
     if args.flag("--version") {
@@ -386,9 +463,19 @@ pub fn run(raw: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let paths = Paths::discover_opt(args.value("--home"))?;
     if args.flag("--read-only") && command != "mcp" {
         return Err(Error::new("--read-only 仅用于 mcp 命令"));
+    }
+    let paths = Paths::discover_opt(args.value("--home"))?;
+    if command == "doctor" {
+        // Report broken configuration even when normal startup cannot open the library.
+        let value = doctor(&paths, args.flag("--share"));
+        if args.flag("--json") {
+            println!("{value}");
+        } else {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        return Ok(());
     }
     if command == "mcp" {
         if args.pos.len() > 2 {
@@ -479,8 +566,13 @@ pub fn run(raw: Vec<String>) -> Result<()> {
             if page == 0 || !(1..=100).contains(&limit) {
                 return Err(Error::new("页码应大于零，每页 1–100 首"));
             }
-            let (total, tracks) = provider.search(&keyword, page - 1, limit)?;
-            store.remember(&tracks)?;
+            let (total, tracks) = if args.flag("--local") {
+                store.search_local(&keyword, page - 1, limit)?
+            } else {
+                let result = provider.search(&keyword, page - 1, limit)?;
+                store.remember(&result.1)?;
+                result
+            };
             if !args.flag("--json") {
                 table(&tracks);
                 println!("共 {total} 首 · 第 {page} 页");
@@ -579,7 +671,9 @@ pub fn run(raw: Vec<String>) -> Result<()> {
                     s.lyrics_bar_position = sub.into();
                     paths.save_settings(&s)?;
                 }
-                if !args.flag("--json") {
+                if args.flag("--json") {
+                    println!("{}", json!({"position":sub,"lyrics_bar":s.lyrics_bar}));
+                } else {
                     let pos_desc = match sub {
                         "left" => "居中图标左侧",
                         "right" => "右侧托盘前",
@@ -603,7 +697,12 @@ pub fn run(raw: Vec<String>) -> Result<()> {
                     s.lyrics_bar_position = target_pos.into();
                     paths.save_settings(&s)?;
                 }
-                if !args.flag("--json") {
+                if args.flag("--json") {
+                    println!(
+                        "{}",
+                        json!({"position":target_pos,"lyrics_bar":s.lyrics_bar})
+                    );
+                } else {
                     let pos_desc = match target_pos {
                         "left" => "居中图标左侧",
                         "right" => "右侧托盘前",
@@ -1182,39 +1281,6 @@ pub fn run(raw: Vec<String>) -> Result<()> {
             } else {
                 value
             };
-            if !args.flag("--json") {
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            }
-            value
-        }
-        "doctor" => {
-            let mut active_env = serde_json::Map::new();
-            for key in [
-                "WOCLI_HOME",
-                "WOCLI_RUNTIME_DIR",
-                "WOCLI_DOWNLOAD_DIR",
-                "WOCLI_AUDIO_OUTPUT",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "NO_PROXY",
-            ] {
-                if let Ok(v) = std::env::var(key) {
-                    active_env.insert(key.into(), json!(v));
-                }
-            }
-            let value = json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "engine": "rodio/symphonia",
-                "runtime": "native",
-                "platform": std::env::consts::OS,
-                "architecture": std::env::consts::ARCH,
-                "home": paths.home,
-                "runtime_dir": paths.runtime,
-                "socket": paths.socket(),
-                "env": active_env,
-                "service_running": ipc::request(&paths, json!({"op":"status"}), false)?.is_some(),
-            });
             if !args.flag("--json") {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             }

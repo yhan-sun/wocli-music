@@ -91,7 +91,7 @@ Choose **退出播放器 (Quit player)** in the tray menu to stop playback and d
 ### 1. Interactive Terminal UI & Floating Lyrics (TUI)
 - Keyboard shortcuts (Vim keys `j`/`k`/`g`/`G`, `/` search) and full mouse support (seeking, clicking).
 - Press <kbd>v</kbd> to enter full-screen synchronized lyrics.
-- **Gapless Playback & Soft Volume Transitions**: Intelligently preloads upcoming tracks and lyrics in the background for zero-pause track switching; micro-fades audio on pause, resume, seek, and skip to eliminate DAC transient pops. Configurable via `wocli config gapless true/false`.
+- **Preloading and volume transitions** Use `wocli config gapless true` to prepare the next track. Failed preloads are retried at normal playback time. Actual transitions depend on the source, device and network.
 - Manage local lossless audio and millions of online tracks in one place; press <kbd>d</kbd> for background downloading.
 
 ### 2. Boss Mode: Fictional Engineering Workspace
@@ -151,6 +151,9 @@ wocli play ~/Music/song.flac   # Play local file
 wocli next / wocli prev        # Skip tracks
 wocli volume 60                # Adjust volume (0-100)
 wocli config theme catppuccin  # Switch theme (transparent/catppuccin/tokyo-night/nord/gruvbox/dracula/default)
+wocli search Artist --local    # Search stored metadata, including online tracks
+wocli doctor --share --json   # Omit local paths and proxy details
+wocli boss off                # Required before starting or changing tracks in boss mode
 wocli config gapless true      # Enable gapless playback with background preloading
 wocli status --json            # Inspect playback status
 wocli boss                     # Toggle boss stealth mode

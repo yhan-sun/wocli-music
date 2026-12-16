@@ -43,13 +43,17 @@ impl Paths {
                 config.join("wocli-music")
             }
         };
-        fs::create_dir_all(&home)?;
-        let home = fs::canonicalize(&home).unwrap_or(home);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&home, fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&home)?;
         }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&home)?;
+        let home = fs::canonicalize(&home).unwrap_or(home);
         let tag = format!("{:x}", Sha256::digest(home.to_string_lossy().as_bytes()));
         let runtime = if let Some(value) = env::var_os("WOCLI_RUNTIME_DIR") {
             PathBuf::from(value)
@@ -158,6 +162,25 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_favorites_added ON favorites(added);
             CREATE INDEX IF NOT EXISTS idx_members_name_position ON members(name, position);")?;
         Ok(Self { db })
+    }
+    pub fn search_local(
+        &self,
+        keyword: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<Track>)> {
+        let filter = "FROM tracks WHERE instr(lower(json_extract(data,'$.title') || ' ' || coalesce(json_extract(data,'$.artist'),'')),lower(?1)) > 0";
+        let total = self
+            .db
+            .query_row(&format!("SELECT count(*) {filter}"), [keyword], |row| {
+                row.get(0)
+            })?;
+        let offset = page.saturating_mul(limit).min(total);
+        let rows = self.tracks(
+            &format!("SELECT data {filter} ORDER BY rowid DESC LIMIT ?2 OFFSET ?3"),
+            &[&keyword, &limit, &offset],
+        )?;
+        Ok((total, rows))
     }
     pub fn remember(&self, tracks: &[Track]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;

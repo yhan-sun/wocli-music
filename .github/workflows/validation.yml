@@ -1,0 +1,30 @@
+name: Native validation
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libasound2-dev
+      - run: rustup toolchain install 1.93.1 --profile minimal --component clippy,rustfmt
+      - run: rustup default 1.93.1
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked
+      - if: runner.os != 'Windows'
+        run: |
+          python3 scripts/test_distribution_install.py
+          python3 docs/optimization/checks.py target/debug/wocli
+      - if: runner.os == 'Windows'
+        run: ./scripts/test_install_windows.ps1 -BinaryPath ./target/debug/wocli.exe
+      - if: runner.os == 'Linux'
+        run: node --test cloudflare/worker.test.mjs

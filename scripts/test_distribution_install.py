@@ -59,6 +59,11 @@ else:
         else:
             assert urls[0].startswith('https://api.github.com/'), urls
             assert all(u.startswith('https://github.com/yhan-sun/wocli-music/') for u in urls[1:]), urls
+        sentinel = destination / 'unrelated.txt'
+        sentinel.write_text('keep')
+        subprocess.run(['bash', str(ROOT / 'install.sh'), '--uninstall', '--dir', str(destination)], env=environment, check=True)
+        assert sentinel.read_text() == 'keep'
+        assert not (destination / 'wocli').exists()
     for broken in ['', valid + valid, '0' * 64 + f'  {archive.name}\n']:
         sums.write_text(broken)
         destination = root / 'failed-install'
@@ -66,4 +71,13 @@ else:
         result = subprocess.run(['bash', str(ROOT / 'install.sh')], env=environment, capture_output=True, text=True)
         assert result.returncode != 0
         assert not destination.exists(), result.stdout + result.stderr
+    binary.write_text('#!/bin/sh\necho "wocli-music 0.0.0"\n')
+    with tarfile.open(archive, 'w:gz') as tar:
+        tar.add(bundle, arcname=name)
+    sums.write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + f'  {archive.name}\n')
+    destination.mkdir()
+    original = destination / 'wocli'
+    original.write_text('keep')
+    result = subprocess.run(['bash', str(ROOT / 'install.sh')], env=environment, capture_output=True, text=True)
+    assert result.returncode != 0 and original.read_text() == 'keep'
     print('Mirror/direct routing, real installation and missing/duplicate/mismatched checksum tests passed.')

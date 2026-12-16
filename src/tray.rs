@@ -296,6 +296,11 @@ pub fn stop(paths: &Paths) -> Result<()> {
 }
 
 pub fn start(paths: &Paths) -> Result<()> {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return Err(Error::new(
+            "当前平台不支持图形托盘，请使用 CLI 或 TUI 控制播放",
+        ));
+    }
     if status(paths)? {
         return Ok(());
     }
@@ -401,9 +406,12 @@ mod macos {
     use objc::declare::ClassDecl;
     use objc::runtime::{Class, Object, Sel};
     use objc::{class, msg_send, sel, sel_impl};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::Ordering;
+    use std::{collections::VecDeque, sync::Mutex};
 
-    static PENDING_ACTION: AtomicU32 = AtomicU32::new(0);
+    static ACTIONS: Mutex<VecDeque<isize>> = Mutex::new(VecDeque::new());
+    const TAG_PLAY: isize = 21;
+    const TAG_PAUSE: isize = 22;
 
     const TAG_INFO: isize = 0;
     const TAG_STATUS: isize = 1;
@@ -422,7 +430,10 @@ mod macos {
     const TAG_QUIT: isize = 99;
 
     unsafe fn trigger_action(tag: isize) {
-        PENDING_ACTION.store(tag as u32, Ordering::SeqCst);
+        ACTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(tag);
         let app = NSApp();
         let empty_event: id = msg_send![
             class!(NSEvent),
@@ -452,6 +463,20 @@ mod macos {
             let tag: isize = msg_send![sender, tag];
             trigger_action(tag);
         }
+    }
+
+    extern "C" fn on_remote_play(_this: &Object, _cmd: Sel, _event: id) -> isize {
+        unsafe {
+            trigger_action(TAG_PLAY);
+        }
+        0 // MPRemoteCommandHandlerStatusSuccess
+    }
+
+    extern "C" fn on_remote_pause(_this: &Object, _cmd: Sel, _event: id) -> isize {
+        unsafe {
+            trigger_action(TAG_PAUSE);
+        }
+        0 // MPRemoteCommandHandlerStatusSuccess
     }
 
     extern "C" fn on_remote_toggle(_this: &Object, _cmd: Sel, _event: id) -> isize {
@@ -486,6 +511,14 @@ mod macos {
                     on_menu_action as extern "C" fn(&Object, Sel, id),
                 );
                 decl.add_method(
+                    sel!(onRemotePlay:),
+                    on_remote_play as extern "C" fn(&Object, Sel, id) -> isize,
+                );
+                decl.add_method(
+                    sel!(onRemotePause:),
+                    on_remote_pause as extern "C" fn(&Object, Sel, id) -> isize,
+                );
+                decl.add_method(
                     sel!(onRemoteToggle:),
                     on_remote_toggle as extern "C" fn(&Object, Sel, id) -> isize,
                 );
@@ -514,8 +547,8 @@ mod macos {
             if center != nil {
                 let cmds: &[(Sel, Sel)] = &[
                     (sel!(togglePlayPauseCommand), sel!(onRemoteToggle:)),
-                    (sel!(playCommand), sel!(onRemoteToggle:)),
-                    (sel!(pauseCommand), sel!(onRemoteToggle:)),
+                    (sel!(playCommand), sel!(onRemotePlay:)),
+                    (sel!(pauseCommand), sel!(onRemotePause:)),
                     (sel!(previousTrackCommand), sel!(onRemotePrev:)),
                     (sel!(nextTrackCommand), sel!(onRemoteNext:)),
                 ];
@@ -897,9 +930,15 @@ mod macos {
                 }
 
                 // 1. 处理来自菜单项的操作
-                let action = PENDING_ACTION.swap(0, Ordering::Relaxed);
+                let action = ACTIONS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                    .unwrap_or_default();
                 if action > 0 && !quitting {
-                    let request = match action as isize {
+                    let request = match action {
+                        TAG_PLAY => Some(json!({"op":"resume"})),
+                        TAG_PAUSE => Some(json!({"op":"pause"})),
                         TAG_TOGGLE => Some(json!({"op":"toggle"})),
                         TAG_PREV => Some(json!({"op":"prev"})),
                         TAG_NEXT => Some(json!({"op":"next"})),
@@ -937,14 +976,14 @@ mod macos {
                     };
                     if let Some(request) = request {
                         if backend.send(request) {
-                            if action as isize == TAG_QUIT {
+                            if action == TAG_QUIT {
                                 quitting = true;
                                 set_item_title(item_quit, "正在退出播放器…");
                                 let _: () = msg_send![item_quit, setEnabled: NO];
                             }
                         } else {
                             eprintln!("托盘请求队列已满或后台工作线程已停止，请稍后重试");
-                            if action as isize == TAG_QUIT {
+                            if action == TAG_QUIT {
                                 set_item_title(item_quit, "退出失败，点击重试");
                             }
                         }

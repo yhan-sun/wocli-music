@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wocli-music · 终端交互提案</title>
+<style>
+:root{color-scheme:light;--ink:#20352c;--green:#166343;--rule:#cdd4c8;--paper:#f5f5ef;--mono:"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 "PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(1120px,93%);margin:auto;padding:24px 0 36px}
+header,.bar,.controls,nav,.brand,.switch{display:flex;align-items:center}
+header,.bar{justify-content:space-between;gap:16px}
+header{padding-bottom:18px;border-bottom:1px solid var(--rule);font:13px var(--mono)}
+.brand{font-size:18px;font-weight:bold;letter-spacing:-.6px;gap:11px}
+.brand svg{color:var(--green)}
+h1{font-size:clamp(23px,3vw,32px);margin:0;letter-spacing:-.02em}
+.bar{margin:24px 0 18px;flex-wrap:wrap}
+.controls{gap:15px;flex-wrap:wrap}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}
+button:focus-visible,input:focus-visible{outline:2px solid #b45429;outline-offset:3px}
+.switch{border:1px solid #b9c3b8;border-radius:6px;padding:3px;gap:2px}
+.switch button{padding:6px 11px;border-radius:4px;font:13px var(--mono)}
+.switch [aria-pressed=true]{background:var(--ink);color:white}
+nav{gap:24px;flex-wrap:wrap}
+nav button{position:relative;padding:6px 0 10px;font-weight:550;color:#52675b}
+nav button[aria-pressed=true]{color:var(--green);font-weight:700}
+nav button[aria-pressed=true]:after{content:"";height:3px;background:var(--green);position:absolute;bottom:0;left:0;right:0}
+nav button:hover,.controls>button:hover{color:#993c1c}
+.stage{background-color:#e8ece2;background-image:radial-gradient(#c9d0c2 0.75px,transparent 1px);background-size:10px 10px;border:1px solid var(--rule);border-radius:8px;padding:24px;display:flex;min-height:450px;overflow:auto}
+#term{--fg:#e3ebd7;--dim:#adc0a9;--bright:#cef49e;--pane:#1e3025;--bg:#111b16;--select:#37543a;--warn:#ffbd95;background:var(--bg);color:var(--fg);box-shadow:0 8px 24px #15251e25,0 1px 3px #15251e44;border-radius:7px;padding:1ch;margin:auto;flex:none;font:15px/1.5 var(--mono);font-variant-ligatures:none}
+#term:focus-visible{outline:2px solid #40875d;outline-offset:4px}
+#term.hc{--fg:white;--dim:#dedede;--bright:#fff183;--bg:black;--pane:#181818;--select:#23466b;--warn:#ffbfab}
+#screen{position:relative;overflow:hidden}
+.cell{position:absolute;height:1.5em;line-height:1.5em;text-align:left;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+button.cell:hover{background:var(--fg);color:var(--bg)}
+.line{background:linear-gradient(currentColor,currentColor) center/100% 2px no-repeat}.cell:focus-visible{outline:1px solid var(--warn);outline-offset:-1px}
+.dim{color:var(--dim)}.bright{color:var(--bright);font-weight:700}.pane{background:var(--pane)}.sel{background:var(--select);color:white;font-weight:bold}.warn{color:var(--warn);font-weight:bold}.mark{background:var(--bright);color:var(--bg);font-weight:700}.center{text-align:center}.end{text-align:right}
+input.cell{border:0;border-radius:0;background:var(--pane);color:var(--fg);font:inherit;padding:0 1ch;caret-color:var(--bright)}
+.guide{display:grid;grid-template-columns:minmax(230px,1fr) minmax(300px,1.25fr);gap:36px;padding:19px 0}
+.guide h2{margin:0;font-size:17px}
+p{margin:4px 0;color:#486053}
+#tips{display:flex;flex-wrap:wrap;gap:8px 16px;align-content:start}
+#tips span{display:flex;align-items:center;gap:7px;color:#486053;font-size:14px}
+kbd{display:inline-block;border:1px solid #b9c3b8;border-bottom-width:2px;border-radius:4px;min-width:24px;text-align:center;padding:2px 5px;background:#fff;font:13px var(--mono)}
+footer{font-size:13px;padding-top:14px;color:#52675b;border-top:1px solid var(--rule)}
+@media(max-width:720px){main{padding-top:15px}header{font-size:11px}.brand{font-size:15px}.bar{margin:14px 0 8px;gap:8px}.stage{padding:12px;min-height:360px}.guide{grid-template-columns:1fr;gap:12px}.controls{gap:10px}.switch button{padding:6px}nav{gap:16px;font-size:14px}}
+</style>
+<main>
+<header><div class="brand"><svg width="31" height="23" viewBox="0 0 31 23" aria-hidden="true"><path d="M2 8V15M8 4V19M14 1V22M20 6V17M26 9V14" stroke="currentColor" stroke-width="3"/></svg>wocli / music</div><div>交互提案 · v0.4.16</div></header>
+<div class="bar"><h1>终端布局预览</h1><div class="controls">
+<div class="switch" aria-label="模拟终端尺寸"><button data-width="30">30×16</button><button data-width="80">80×24</button><button data-width="120">120×28</button></div>
+<button id="contrast" aria-pressed="false">高对比度</button><button id="reset">重置</button></div></div>
+<nav aria-label="演示场景"><button data-mode="queue">播放队列</button><button data-mode="empty">首次打开</button><button data-mode="search">搜索</button><button data-mode="lyrics">沉浸歌词</button><button data-mode="error">播放失败</button></nav>
+<div class="stage"><div id="term" tabindex="0" aria-label="终端模拟器，可使用方向键、回车、空格和 V"><div id="screen"></div></div></div>
+<section class="guide"><div aria-live="polite"><h2 id="title"></h2><p id="desc"></p></div><div id="tips"></div></section>
+<footer>离线原型 · 使用示例曲目和模拟进度，按键只改变当前页面。这里展示了建议的交互，不会连接后台、读取曲库或播放音频。尺寸按字符格近似模拟，实际字宽取决于终端和字体。</footer>
+</main>
+<script>
+const $=s=>document.querySelector(s), term=$('#term'), screenEl=$('#screen');
+const songs=[
+ ['夜航','回声计划',254],['雨后的街道','林间',218],['山海之间','远山',286],
+ ['Sunday Morning','Paper Moon',231],['散步到月亮升起','回声计划',265],
+ ['光の向こう','青い部屋',243],['末班车','林间',207],['夜航','回声计划',254],['A Quiet Place','Paper Moon',312]
+];
+const lyric=['城市的灯，一盏盏亮起','晚风翻过没读完的书','穿过街角，走过长桥','远处的列车驶向星空','让脚步慢一些','让旋律再停留一会','把一整天的喧闹，留在身后','今晚的路还有很长','沿着灯火，慢慢回家','一首歌，陪你走到天亮'];
+const notes={
+ queue:['光标和播放位置各有标记','第 1、8 项是同一首歌。移动光标查看选中项，按 Enter 才切换播放位置。'],
+ empty:['给第一次使用的人一个起点','空列表收起播放全部，直接提供样例搜索和导入预览。'],
+ search:['搜索词和结果保持一致','输入歌名或歌手时先移除旧结果。按 Enter 提交，在结果里再按 Enter 播放。'],
+ lyrics:['优先保留当前歌词','窄窗隐藏重复按钮和次要信息。按 v 返回时保留原来的光标和滚动位置。'],
+ error:['让错误带着下一步操作','先显示简短原因。重试保留队列和当前项，跳过只切到下一项。'],
+ import:['先确认影响范围','离线导入样例保留未匹配记录。提交前说明哪些曲目可以播放，按 Esc 可以取消。']
+};
+const keyTips=[['↑ ↓','选择'],['Enter','播放选中'],['Space','暂停 / 继续'],['/','搜索'],['v','歌词'],['[ ]','切歌'],['Esc','返回']];
+let width=innerWidth<660?30:innerWidth<1080?80:120, height, mode, chosen, now, playing, seconds, draft, submitted, results, returnMode;
+const seq=songs.map((_,i)=>i);
+function reset(){chosen=1;now=0;seconds=93;playing=true;returnMode='queue';draft='';submitted='';results=[];mode='queue';render()}
+function go(m){
+ if(m==='lyrics' && now<0)return;
+ if(m==='lyrics' && mode!=='lyrics')returnMode=mode;
+ if(m==='empty'){now=-1;seconds=0;playing=false;chosen=0}
+ if(m==='search'){if(mode!=='search')draft='';submitted='';results=[]}
+ if(m==='error'){if(now<0){now=0;seconds=93}playing=false}
+ mode=m;render()
+}
+function scenario(m){reset();go(m);if(m!=='search')term.focus({preventScroll:true})}
+function play(i){now=chosen=i;playing=true;seconds=i===0?93:0;go('queue')}
+function toggle(){
+ if(mode==='error'){playing=true;chosen=now;go('queue');return}
+ if(now<0)return;
+ playing=!playing;render()
+}
+function step(n){if(now>=0)play((now+n+songs.length)%songs.length)}
+function enter(){
+ if(mode==='error'){playing=true;chosen=now;go('queue');return}
+ if(mode==='queue'||(mode==='search'&&results.includes(chosen)))play(chosen);
+ else if(mode==='lyrics')toggle();
+ else if(mode==='empty')go('search');
+ else if(mode==='import'){chosen=0;go('queue')}
+}
+function navigate(dir){
+ const list=mode==='queue'?seq:mode==='search'?results:[];
+ if(!list.length)return;
+ chosen=list[Math.max(0,Math.min(list.length-1,list.indexOf(chosen)+dir))];render()
+}
+function back(){if(mode==='lyrics'){mode=returnMode;render()}else go(now<0?'empty':'queue')}
+function search(){
+ submitted=draft.trim();
+ if(!submitted){render();return}
+ const unique=new Set();
+ results=seq.filter(i=>{
+   const [t,a]=songs[i];
+   if(unique.has(t)||!(t+' '+a).toLowerCase().includes(submitted.toLowerCase()))return false;
+   unique.add(t);return true
+ });
+ if(results.length)chosen=results[0];render()
+}
+function label(x,y,n,str,style='',fn){
+ let e=document.createElement(fn?'button':'div');
+ e.className='cell '+style;e.style.cssText='top:'+1.5*y+'em;left:'+x+'ch;width:'+n+'ch';
+ e.textContent=str;if(fn)e.onclick=fn;
+ screenEl.append(e);return e
+}
+function center(y,str,style,fn){return label(0,y,width,str,'center '+style,fn)}
+function time(n){return [Math.floor(n/60),Math.floor(n%60)].map(x=>('0'+x).slice(-2)).join(':')}
+function lyricPanel(x,n,top,bottom){
+ let lines=now===0||now===7?lyric:['暂无同步歌词'];
+ let focus=Math.min(lines.length-1,Math.floor(seconds/15));
+ let count=Math.min(lines.length,Math.ceil((bottom-top)/2));
+ let first=Math.max(0,Math.min(focus-Math.floor(count/2),lines.length-count));
+ let y=top+Math.max(0,Math.floor((bottom-top-(count*2-1))/2));
+ for(let i=first;i<first+count;i++,y+=2)label(x,y,n,lines[i],'center '+(i===focus?'bright pane':'dim'))
+}
+function render(){
+ height=width===30?16:width===80?24:28;
+ let small=width===30,wide=width===120,foot=height-4;
+ let focus=term.contains(document.activeElement);
+ screenEl.replaceChildren();
+ screenEl.style.width=width+'ch';screenEl.style.height=(height*1.5)+'em';
+ document.querySelectorAll('[data-mode]').forEach(e=>e.setAttribute('aria-pressed',e.dataset.mode===mode));
+ document.querySelectorAll('[data-width]').forEach(e=>e.setAttribute('aria-pressed',+e.dataset.width===width));
+ $('#title').textContent=notes[mode][0];$('#desc').textContent=notes[mode][1];
+ $('#tips').replaceChildren();
+ let tips=mode==='empty'?[['/','搜索'],['I','导入样例']]:mode==='error'?[['Enter','重试'],[']','跳过'],['Esc','返回']]:mode==='import'?[['Enter','导入样例'],['Esc','取消']]:mode==='lyrics'?[['Space','暂停 / 继续'],['v','返回列表'],['[ ]','切歌']]:mode==='search'?[['Enter','提交 / 播放'],['↑ ↓','选择'],['/','重新搜索'],['Esc','返回']]:keyTips;
+ for(const [k,t] of tips){let s=document.createElement('span'),b=document.createElement('kbd');b.textContent=k;s.append(b,t);$('#tips').append(s)}
+ label(0,0,small?7:20,small?'wocli':'wocli / music','bright');
+ label(width-(small?21:32),0,small?6:10,'/ 搜索','dim',()=>go('search'));
+ label(width-(small?14:20),0,small?6:10,now<0?'导入':'队列','dim',()=>go(now<0?'import':'queue'));
+ if(now>=0)label(width-(small?7:10),0,small?7:10,mode==='lyrics'?'v 返回':'v 歌词','bright end',()=>mode==='lyrics'?back():go('lyrics'));
+ if(mode==='queue'||mode==='search'){
+   const searching=mode==='search', list=searching?results:seq;
+   let x=small?0:18, n=width-x-(wide?38:0);
+   if(!small){
+     label(0,2,15,'音乐库','dim');
+     label(0,4,15,now<0?'  我喜欢     0':'  播放队列   9',searching?'dim':'bright pane',()=>go(now<0?'empty':'queue'));
+     label(0,5,15,'  搜索歌曲',searching?'bright pane':'dim',()=>go('search'));
+     label(0,6,15,'  导入预览','dim',()=>go('import'));
+     if(now>=0){label(0,9,16,'当前播放位置','dim');label(0,10,15,'  '+(now+1)+' / 9','bright')}
+   }
+   if(wide&&now>=0){
+     label(width-35,2,35,'同步歌词','dim');
+     lyricPanel(width-36,36,3,foot-1)
+   }
+   if(searching){
+     const entry=document.createElement('input');
+     entry.className='cell';entry.style.cssText='top:3em;left:'+x+'ch;width:'+(n-8)+'ch';
+     entry.setAttribute('aria-label','搜索示例歌曲');entry.value=draft;entry.placeholder='歌名或歌手';
+     screenEl.append(entry);label(x+n-7,2,7,'搜索','mark center',search);
+     entry.oninput=()=>{draft=entry.value;if(submitted){submitted='';results=[];render()}};
+     if(!submitted){entry.focus({preventScroll:true});entry.setSelectionRange(draft.length,draft.length)}
+     if(!submitted)label(x,4,n,'试试「夜航」或「林间」','dim');
+     else if(!list.length)label(x,4,n,'没有结果，按 / 修改搜索词','warn');
+   }else{
+     label(x,2,n,'播放队列  ·  9 首','bright');
+     if(!small)label(x+n-13,2,13,'顺序播放','dim end')
+   }
+   if(list.length){
+     let start=small?4:5, count=foot-start-1;
+     label(x,start-1,n,'     歌曲','pane dim');
+     if(!small)label(x+n-24,start-1,17,'歌手','dim');
+     label(x+n-6,start-1,6,'时长','dim end');
+     let index=Math.max(0,list.indexOf(chosen)), from=Math.min(Math.max(0,list.length-count),Math.max(0,index-count+1));
+     list.slice(from,from+count).forEach((i,r)=>{
+       let y=start+r, [t,a,d]=songs[i], sel=i===chosen;
+       let row=label(x,y,n,'',sel?'sel':'',()=>{if(chosen===i)play(i);else{chosen=i;render()}});
+       row.setAttribute('aria-label',(sel?'选中 ':'')+t+' '+a+' 第'+(r+from+1)+'项');
+       let item=(dx,w,value,c='')=>{let e=label(x+dx,y,w,value,c);e.style.pointerEvents='none'};
+       item(0,2,sel?'>':'','bright');item(2,3,now===i?(playing?'▶':'Ⅱ'):String(r+from+1),'bright');
+       item(5,n-(small?11:30),t,now===i?'bright':'');
+       if(!small)item(n-24,17,a,'dim');
+       item(n-6,6,time(d),'dim end')
+     });
+     label(x,foot-1,n,small?'已选 '+(index+1)+'/'+list.length+'  '+songs[chosen][1]:'↑↓ 选择    Enter 播放选中    Space 暂停 / 继续','dim');
+   }
+ }else if(mode==='lyrics'){
+   center(2,songs[now][0]+' · '+songs[now][1],'dim');
+   lyricPanel(0,width,3,foot);
+ }else{
+   let mid=Math.floor(foot/2);
+   if(mode==='empty'){
+     center(mid-2,'还没有喜欢的歌曲','bright');
+     center(mid, ' /  搜索第一首歌 ','mark',()=>go('search'));
+     center(mid+2,' I  导入歌单样例 ','pane',()=>go('import'));
+   }else if(mode==='error'){
+     center(mid-3,'当前音源连接超时','warn');
+     center(mid-1,'已保留播放队列','dim');
+     center(mid+1,' Enter  重试本曲 ','mark',enter);
+     center(mid+3,' ]  跳过本曲 ','pane',()=>step(1));
+   }else if(mode==='import'){
+     center(mid-3,'导入「深夜电台」','bright');
+     center(mid-1,'可播放 9 首 · 待匹配 2 首','');
+     center(mid,'未匹配条目保留在歌单中','dim');
+     center(mid+2,' Enter  确认导入 ','mark',enter);
+     center(mid+4,'Esc 取消','dim',back);
+   }
+ }
+ label(0,foot,width,'─'.repeat(width),'dim');
+ if(now>=0){
+   const [t,a,d]=songs[now];
+   label(0,foot+1,width-9,small?t:t+' · '+a,'bright',()=>mode==='lyrics'?back():go('lyrics'));
+   label(width-9,foot+1,9,mode==='error'?'播放失败':playing?'正在播放':'已暂停',mode==='error'?'end warn':'dim end');
+   const size=width-14,pos=Math.floor(seconds/d*size);
+   label(0,foot+2,6,time(seconds),'dim');
+   label(7,foot+2,size,'','line dim');
+   if(pos)label(7,foot+2,pos,'','line bright');
+   label(7+pos,foot+2,1,'●','bright');
+   label(width-6,foot+2,6,time(d),'end dim');
+   label(0,foot+3,8,'[ 上一首','pane center',()=>step(-1));
+   label(9,foot+3,small?10:16,mode==='error'?'重试':(small?'':'Space  ')+(playing?'暂停':'播放'),'mark center',toggle);
+   label(small?20:26,foot+3,8,'] 下一首','pane center',()=>step(1));
+   if(!small)label(width-30,foot+3,30,'320k     音量 60%','dim end');
+ }else center(foot+2,'未播放','dim');
+ if(focus&&document.activeElement.tagName!=='INPUT')term.focus({preventScroll:true});
+ resize()
+}
+function resize(){
+ let available=$('.stage').clientWidth-(innerWidth<720?26:50);
+ term.style.fontSize=Math.min(width===30?17:width===80?16:14,Math.max(12,available/(width+2)/.61))+'px'
+}
+document.querySelectorAll('[data-width]').forEach(b=>b.onclick=()=>{width=+b.dataset.width;term.focus({preventScroll:true});render()});
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>scenario(b.dataset.mode));
+$('#reset').onclick=()=>{term.focus({preventScroll:true});reset()};
+$('#contrast').onclick=()=>{let active=term.classList.toggle('hc');$('#contrast').setAttribute('aria-pressed',active);$('#contrast').textContent=active?'恢复墨绿':'高对比度'};
+document.addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey||e.isComposing)return;
+ if(e.target.tagName==='INPUT'){
+   if(e.key==='Enter'){e.preventDefault();search();if(submitted)term.focus()}
+   if(e.key==='Escape')back();
+   return
+ }
+ if(e.target.tagName==='BUTTON'&&(e.key==='Enter'||e.key===' ')&&e.target.matches(':focus-visible'))return;
+ const fn={'j':()=>navigate(1),'ArrowDown':()=>navigate(1),'k':()=>navigate(-1),'ArrowUp':()=>navigate(-1),
+  'Enter':enter,' ':toggle,'[':()=>step(-1),']':()=>step(1),'/':()=>go('search'),
+  'v':()=>mode==='lyrics'?back():go('lyrics'),'I':()=>go('import'),'Escape':back}[e.shiftKey&&e.key==='i'?'I':e.key];
+ if(fn){e.preventDefault();term.focus({preventScroll:true});fn()}
+});
+window.addEventListener('resize',resize);reset()
+</script>
+</html>

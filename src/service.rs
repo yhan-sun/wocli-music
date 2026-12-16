@@ -104,8 +104,8 @@ pub struct PreloadedTrack {
     pub lyrics: Option<String>,
 }
 struct PreloadState {
-    _generation: u64,
-    _index: usize,
+    serial: u64,
+    index: usize,
     cancelled: Arc<AtomicBool>,
 }
 #[derive(Serialize, Deserialize, Default)]
@@ -193,6 +193,8 @@ struct Service {
     last_device_check: Instant,
     visualizer_seen: Option<Instant>,
     play_token: Option<String>,
+    preload_serial: u64,
+    preload_blocked: bool,
     preload: Option<PreloadState>,
     preloaded: Option<PreloadedTrack>,
 }
@@ -265,6 +267,8 @@ impl Service {
             last_device_check: Instant::now(),
             visualizer_seen: None,
             play_token: None,
+            preload_serial: 0,
+            preload_blocked: false,
             preload: None,
             preloaded: None,
         })
@@ -383,6 +387,7 @@ impl Service {
         )
     }
     fn cancel_preload(&mut self) {
+        self.preload_blocked = false;
         if let Some(state) = self.preload.take() {
             state.cancelled.store(true, Ordering::Relaxed);
         }
@@ -705,7 +710,7 @@ impl Service {
         self.current_source = preloaded.source;
         self.rejected_sources.clear();
         self.index = preloaded.index;
-        self.requested_quality = preloaded.quality.clone();
+        self.requested_quality = self.settings.quality.clone();
         self.quality = preloaded.quality;
         self.received = 0;
         self.total = 0;
@@ -776,6 +781,7 @@ impl Service {
         if !self.settings.gapless
             || self.phase != "playing"
             || self.player.buffering()
+            || self.preload_blocked
             || self.preload.is_some()
             || self.preloaded.is_some()
         {
@@ -807,10 +813,11 @@ impl Service {
         let track = self.queue[index].clone();
         let quality = self.settings.quality.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let generation = self.generation;
+        self.preload_serial += 1;
+        let generation = self.preload_serial;
         self.preload = Some(PreloadState {
-            _generation: generation,
-            _index: index,
+            serial: generation,
+            index,
             cancelled: cancelled.clone(),
         });
         let null = self.player.null;
@@ -931,6 +938,7 @@ impl Service {
             }
         }) {
             self.preload = None;
+            self.preload_blocked = true;
         }
     }
     fn prepare_input(&mut self, input: AudioInput) {
@@ -1483,17 +1491,25 @@ impl Service {
         } else {
             request["op"].as_str().unwrap_or_default()
         };
-        if op == "prepare_play" {
-            let token = format!("{:032x}", rand::random::<u128>());
-            self.play_token = Some(token.clone());
-            return Ok(json!({"play_token": token}));
-        }
         if op == "play"
             && request.get("play_token").is_some()
             && (request["play_token"].as_str().is_none()
                 || request["play_token"].as_str() != self.play_token.as_deref())
         {
             return Err(Error::coded("cancelled", "播放操作已变化，已取消过期推荐"));
+        }
+        // Commands from the tray, hardware keys, CLI and MCP all share this
+        // boundary. Only an explicit boss action may release concealment.
+        if self.boss && matches!(op, "prepare_play" | "play" | "next" | "prev") {
+            return Err(Error::coded(
+                "boss_active",
+                "老板模式已开启，请先执行 wocli boss off 再播放或切歌",
+            ));
+        }
+        if op == "prepare_play" {
+            let token = format!("{:032x}", rand::random::<u128>());
+            self.play_token = Some(token.clone());
+            return Ok(json!({"play_token": token}));
         }
         if [
             "play",
@@ -1570,14 +1586,13 @@ impl Service {
                     self.store.remember(&tracks)?;
                     self.queue = tracks;
                 }
-                self.boss = false;
                 self.boss_previous_phase = None;
                 self.direct_override = request["direct"].as_bool().unwrap_or(false);
                 self.shuffle.reset(self.queue.len(), index);
                 self.begin(index, quality)?;
             }
             "retry" => {
-                if self.phase != "loading" {
+                if !self.boss && self.phase != "loading" {
                     if let Some(direct) = request["direct"].as_bool() {
                         self.direct_override = direct;
                     }
@@ -1664,16 +1679,8 @@ impl Service {
                 self.boss_previous_phase = None;
                 self.stop();
             }
-            "next" => {
-                self.boss = false;
-                self.boss_previous_phase = None;
-                self.advance(false, false)?;
-            }
-            "prev" => {
-                self.boss = false;
-                self.boss_previous_phase = None;
-                self.advance(true, false)?;
-            }
+            "next" => self.advance(false, false)?,
+            "prev" => self.advance(true, false)?,
             "volume" | "mode" | "config" => {
                 let key = if op == "config" {
                     request["key"].as_str().unwrap_or_default()
@@ -1811,6 +1818,9 @@ impl Service {
                     return Err(Error::new("队列已变化，请重新选择歌曲"));
                 }
                 let current = index == self.index;
+                if current && self.boss {
+                    self.boss_previous_phase = None;
+                }
                 let active = ["playing", "paused", "loading"].contains(&self.phase.as_str());
                 let paused = self.phase == "paused" || self.pause_after_load;
                 self.queue.remove(index);
@@ -2251,8 +2261,12 @@ impl Service {
                 self.prune_download_history();
                 self.kick_download();
             }
-            Event::PreloadReady(generation, _index, result) => {
-                if generation != self.generation {
+            Event::PreloadReady(generation, index, result) => {
+                if !self
+                    .preload
+                    .as_ref()
+                    .is_some_and(|p| p.serial == generation && p.index == index)
+                {
                     if let Ok(preloaded) = result {
                         if let Some(path) = preloaded.cache {
                             let _ = fs::remove_file(path);
@@ -2261,6 +2275,7 @@ impl Service {
                     return;
                 }
                 self.preload = None;
+                self.preload_blocked = result.is_err();
                 if let Ok(preloaded) = result {
                     if let Some(old) = self.preloaded.take() {
                         if let Some(path) = old.cache {
@@ -2673,7 +2688,18 @@ mod playback_tests {
             h.service.dispatch(change).unwrap();
             let state = h.service.phase.clone();
             let boss = h.service.boss;
-            let play_token = h.service.dispatch(json!({"op":"prepare_play"})).unwrap();
+            let play_token = if boss {
+                assert_eq!(
+                    h.service
+                        .dispatch(json!({"op":"prepare_play"}))
+                        .unwrap_err()
+                        .code,
+                    "boss_active"
+                );
+                Value::Null
+            } else {
+                h.service.dispatch(json!({"op":"prepare_play"})).unwrap()
+            };
             for action in ["prev", "next", "pause", "resume"] {
                 let error = h
                     .service
@@ -3618,6 +3644,53 @@ mod playback_tests {
     }
 
     #[test]
+    fn boss_rejects_track_changes_at_every_entry_phase() {
+        for phase in ["loading", "playing", "paused"] {
+            let mut h = Harness::new("list");
+            let tracks = vec![h.track("A", true), h.track("B", true)];
+            let other = h.track("C", true);
+            h.service
+                .dispatch(json!({"op":"play", "tracks":tracks}))
+                .unwrap();
+            if phase != "loading" {
+                h.pump("playing");
+            }
+            if phase == "paused" {
+                h.service.dispatch(json!({"op":"pause"})).unwrap();
+            }
+            h.service
+                .dispatch(json!({"op":"boss","active":true}))
+                .unwrap();
+            let generation = h.service.generation;
+            for command in [
+                json!({"op":"next"}),
+                json!({"op":"prev"}),
+                json!({"op":"next"}),
+                json!({"op":"prepare_play"}),
+                json!({"op":"play", "tracks":[other]}),
+            ] {
+                assert_eq!(h.service.dispatch(command).unwrap_err().code, "boss_active");
+            }
+            for op in ["toggle", "retry", "resume"] {
+                h.service.dispatch(json!({"op":op})).unwrap();
+            }
+            assert!(h.service.boss);
+            assert_eq!(h.service.generation, generation);
+            assert_eq!(h.service.queue, tracks);
+            assert_eq!(h.service.index, 0);
+            assert_eq!(h.service.lyrics_snapshot()["title"], "");
+            assert_ne!(h.service.phase, "playing");
+            h.service
+                .dispatch(json!({"op":"boss","active":false}))
+                .unwrap();
+            h.pump(if phase == "paused" {
+                "paused"
+            } else {
+                "playing"
+            });
+        }
+    }
+    #[test]
     fn boss_on_is_idempotent_and_media_keys_cannot_restart_audio() {
         let mut h = Harness::new("list");
         h.service.queue = vec![h.track("one", true)];
@@ -3752,6 +3825,42 @@ mod playback_tests {
         assert_eq!(res["gapless"], true);
         assert!(h.service.settings.gapless);
         assert!(h.service.status().gapless);
+    }
+
+    #[test]
+    fn preload_rejects_replaced_work_and_bounds_failures() {
+        let mut h = Harness::new("list");
+        let tracks = vec![h.track("a", true), h.track("b", true)];
+        h.service
+            .dispatch(json!({"op":"play","tracks":tracks}))
+            .unwrap();
+        h.pump("playing");
+        h.service.player.set_base_for_test(27.0);
+        h.service.tick();
+        let old = loop {
+            let event = h.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            if matches!(event, Event::PreloadReady(_, _, Ok(_))) {
+                break event;
+            }
+            h.service.event(event);
+        };
+        let x = h.track("missing", false);
+        h.service
+            .dispatch(json!({"op":"queue_add","next":true,"tracks":[x]}))
+            .unwrap();
+        h.service.tick();
+        h.service.event(old);
+        assert!(h.service.preloaded.is_none());
+        while !h.service.preload_blocked {
+            h.service
+                .event(h.rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+        let serial = h.service.preload_serial;
+        for _ in 0..100 {
+            h.service.tick();
+        }
+        assert_eq!(serial, h.service.preload_serial);
+        h.service.stop();
     }
 
     #[test]

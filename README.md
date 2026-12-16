@@ -91,7 +91,7 @@ wocli mcp prompt             # 输出 AI 客户端接入提示词（直接复制
 ### 1. 终端交互与沉浸歌词 (TUI)
 - 键盘快捷键（Vim 键位 `j`/`k`/`g`/`G`、`/` 搜索）与鼠标点击、拖拽进度条双向支持。
 - 按 <kbd>v</kbd> 展开全屏高亮实时滚动歌词；按 <kbd>Shift+V</kbd> 开关跟随音乐的频谱动效。 频谱基于本地播放音频估算低高频，峰值会逐渐下落；终端高度不足时隐藏，静音测试输出不产生频谱。若后台仍是旧版本，先 `wocli daemon stop` 再重新播放。
-- **无缝播放与预加载 (Gapless Playback)**：智能后台预加载下一首歌曲与歌词，曲目自然切换 0 延迟；暂停、切歌与继续播放均配备毫秒级平滑音量淡入淡出（Soft Volume Transitions），杜绝 DAC 硬件瞬态杂音/爆音。可通过 `wocli config gapless true/false` 配置。
+- **预加载与音量过渡** 可用 `wocli config gapless true` 提前准备下一首。预加载失败后，本轮等到正常切歌再尝试。实际间隔和声音过渡取决于音源、设备和网络。
 - 本地无损音频与在线数百万曲库统一纳管，按 <kbd>d</kbd> 一键后台下载。
 
 ### 2. 老板模式（虚构工程工作区）
@@ -167,6 +167,9 @@ wocli play ~/Music/song.flac   # 播放本地文件
 wocli next / wocli prev        # 切歌
 wocli volume 60                # 调整音量 (0-100)
 wocli config theme catppuccin  # 切换主题 (transparent/catppuccin/tokyo-night/nord/gruvbox/dracula/default)
+wocli search 演唱者 --local   # 仅查本机曲库记录，含曾搜索的在线曲目
+wocli doctor --share --json   # 隐藏本机路径及代理内容
+wocli boss off                # 显式退出老板模式后才能起播或切歌
 wocli config gapless true      # 开启无缝播放与下一首后台预加载
 wocli status --json            # 获取结构化播放状态
 wocli boss                     # 触发老板模式切换

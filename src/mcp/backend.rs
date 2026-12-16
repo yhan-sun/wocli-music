@@ -322,6 +322,10 @@ impl Backend {
                 } else if let Some(path) = a.path {
                     text(&path, "path", 4096)?;
                     let track = Track::local(&crate::cli::expand_path(&path))?;
+                    let track = store
+                        .track(&track.id)?
+                        .filter(|saved| saved.path == track.path)
+                        .unwrap_or(track);
                     check(cancelled)?;
                     store.remember(std::slice::from_ref(&track))?;
                     vec![track]

@@ -366,18 +366,16 @@ impl Player {
                 } else {
                     sink.pause();
                 }
-            } else {
-                if self.stream.is_some() && self.volume > 0 {
-                    let target_vol = self.volume as f32 / 100.;
-                    sink.set_volume(0.0);
-                    sink.play();
-                    for step in 1..=4 {
-                        std::thread::sleep(Duration::from_millis(4));
-                        sink.set_volume(target_vol * (step as f32 / 4.0));
-                    }
-                } else {
-                    sink.play();
+            } else if self.stream.is_some() && self.volume > 0 {
+                let target_vol = self.volume as f32 / 100.;
+                sink.set_volume(0.0);
+                sink.play();
+                for step in 1..=4 {
+                    std::thread::sleep(Duration::from_millis(4));
+                    sink.set_volume(target_vol * (step as f32 / 4.0));
                 }
+            } else {
+                sink.play();
             }
         } else {
             self.base = position;

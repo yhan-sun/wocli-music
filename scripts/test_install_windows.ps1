@@ -79,6 +79,14 @@ if ($BinaryPath) {
             & wocli --version
             if ($LASTEXITCODE -ne 0) { throw 'Installed command failed' }
         }
+        $sentinel = Join-Path $destination 'keep.txt'
+        Set-Content -LiteralPath $sentinel -Value 'keep'
+        & $installer -InstallDir $destination -Uninstall
+        if (Test-Path (Join-Path $destination 'wocli.exe')) { throw 'Executable not removed' }
+        Assert-Equal (Get-Content -LiteralPath $sentinel) 'keep'
+        if (([Environment]::GetEnvironmentVariable('Path','User') -split ';') -notcontains $destination) { throw 'Pre-existing PATH lost' }
+        & $installer -InstallDir $destination -Uninstall
+        Assert-Equal (Get-Content -LiteralPath $sentinel) 'keep'
         Write-Host 'Offline Windows install/reinstall command discovery tests passed.'
         if ($GatewayUrl) {
             # Run the real installer metadata function with the actual PS web

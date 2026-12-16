@@ -5,7 +5,7 @@
 set -euo pipefail
 
 REPO="yhan-sun/wocli-music"
-DEFAULT_TAG="v0.4.16"
+DEFAULT_TAG="v0.4.17"
 # Set WOCLI_DOWNLOAD_BASE=github to bypass the distribution gateway.
 DOWNLOAD_BASE="${WOCLI_DOWNLOAD_BASE:-https://wocli.yhan.fun}"
 DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
@@ -155,37 +155,75 @@ verify_sha256() {
     fi
 }
 
+# Only the selected installation is managed. Legacy wrappers may share a
+# payload with another installation, so never infer ownership from their path.
+select_install_dir() {
+    local requested="${INSTALL_DIR%/}"
+    [ ! -L "$requested" ] || error "安装目录不能是符号链接: $INSTALL_DIR"
+    CREATED_DIR=0
+    if [ ! -d "$INSTALL_DIR" ]; then
+        if [ "$UNINSTALL" -eq 1 ]; then
+            warn "未找到安装目录: $INSTALL_DIR"
+            exit 0
+        fi
+        mkdir -p -- "$INSTALL_DIR"
+        CREATED_DIR=1
+    fi
+    INSTALL_DIR=$(cd -P -- "$INSTALL_DIR" && pwd -P)
+    [ "$INSTALL_DIR" != / ] || error "不能使用根目录作为安装目录"
+    MANIFEST="$INSTALL_DIR/.wocli-install"
+    PAYLOAD="$INSTALL_DIR/.wocli-music"
+    for path in "$INSTALL_DIR/wocli" "$MANIFEST" "$PAYLOAD"; do
+        [ ! -L "$path" ] || error "检测到符号链接，已停止: $path"
+    done
+    if [ -e "$MANIFEST" ]; then
+        [ -f "$MANIFEST" ] || error "安装清单无效"
+        local schema owner created
+        {
+            IFS= read -r schema && IFS= read -r owner && IFS= read -r created
+        } < "$MANIFEST" || error "无法读取安装清单"
+        [ "$schema" = "wocli-install-v1-$(uname -s)" ] && [ "$owner" = "$INSTALL_DIR" ] &&
+            [[ "$created" =~ ^[01]$ ]] || error "安装清单与目录不匹配"
+        CREATED_DIR=$created
+        if [ -e "$PAYLOAD" ]; then
+            [ -d "$PAYLOAD" ] && [ -z "$(find "$PAYLOAD" -type l -print -quit)" ] ||
+                error "安装资源包含符号链接或目录无效"
+        fi
+    elif [ "$UNINSTALL" -eq 1 ]; then
+        warn "未找到本目录的安装清单，已保留旧版或手工安装的文件: $INSTALL_DIR"
+        exit 0
+    elif [ -e "$PAYLOAD" ]; then
+        error "未确认安装资源归属，已保留: $PAYLOAD"
+    fi
+}
+
 uninstall() {
     info "正在卸载 wocli-music..."
-
-    if command -v wocli >/dev/null 2>&1; then
-        info "正在停止运行中的后台服务..."
-        wocli daemon stop 2>/dev/null || true
+    select_install_dir
+    local target="$INSTALL_DIR/wocli" entry
+    if [ -x "$target" ] && [ -f "$target" ]; then
+        "$target" daemon stop || error "无法停止后台，已取消卸载"
     fi
-
-    local removed=0
-    for target in "$INSTALL_DIR/wocli" "$HOME/.local/bin/wocli" "/usr/local/bin/wocli"; do
-        if [ -f "$target" ] || [ -L "$target" ]; then
-            rm -f "$target"
-            success "已删除: $target"
-            removed=1
-        fi
-    done
-
-    for shared in "$HOME/.local/share/wocli-music" "/usr/local/share/wocli-music"; do
-        if [ -d "$shared" ]; then
-            rm -rf "$shared"
-            success "已删除: $shared"
-            removed=1
-        fi
-    done
-
-    if [ $removed -eq 1 ]; then
-        success "wocli-music 已成功卸载。"
-        printf "\n注意：你的曲库数据与设置仍保存在 ~/.config/wocli-music 中。\n如需彻底清除，可手动删除该目录。\n"
-    else
-        warn "未找到已安装的 wocli 二进制文件。"
+    rm -f -- "$target"
+    # The manifest lists files and directories in child-before-parent order.
+    # Do not remove unlisted data, even if it lives beside the bundled library.
+    while IFS= read -r entry; do
+        case "$entry" in
+            .wocli-music/*)
+                case "/$entry/" in */../*|*/./*) error "安装清单含无效路径" ;; esac
+                if [ -d "$INSTALL_DIR/$entry" ]; then
+                    rmdir -- "$INSTALL_DIR/$entry" 2>/dev/null || true
+                else
+                    rm -f -- "$INSTALL_DIR/$entry"
+                fi ;;
+        esac
+    done < "$MANIFEST"
+    rmdir -- "$PAYLOAD" 2>/dev/null || true
+    rm -f -- "$MANIFEST"
+    if [ "$CREATED_DIR" -eq 1 ]; then
+        rmdir -- "$INSTALL_DIR" 2>/dev/null || true
     fi
+    success "已卸载: ${target}，保留曲库与设置。"
     exit 0
 }
 
@@ -261,7 +299,10 @@ main() {
     tar -xzf "$tmpdir/$filename" -C "$tmpdir"
     local extract_dir="$tmpdir/wocli-music-${version_clean}-${PLATFORM}"
 
-    mkdir -p "$INSTALL_DIR"
+    local candidate_version
+    candidate_version=$("$extract_dir/wocli" --version) || error "新版本无法启动，已保留原安装"
+    [ "$candidate_version" = "wocli-music $version_clean" ] || error "安装包版本不符，已保留原安装"
+    select_install_dir
     if [ -x "$INSTALL_DIR/wocli" ]; then
         info "正在停止旧版本的托盘和后台服务..."
         "$INSTALL_DIR/wocli" tray stop || true
@@ -274,35 +315,29 @@ main() {
         xattr -d com.apple.quarantine "$INSTALL_DIR/wocli" 2>/dev/null || true
         codesign -s - --force "$INSTALL_DIR/wocli" 2>/dev/null || true
     else
-        # Linux: keep lib/ adjacent to binary for ALSA rpath
-        local share_dir
-        if [ "$INSTALL_DIR" = "/usr/local/bin" ] || [ "$INSTALL_DIR" = "/usr/bin" ]; then
-            share_dir="/usr/local/share/wocli-music"
-        else
-            share_dir="$HOME/.local/share/wocli-music"
-        fi
-        mkdir -p "$share_dir"
-        cp -rf "$extract_dir/"* "$share_dir/"
-        chmod +x "$share_dir/wocli"
-
-        # Create wrapper in INSTALL_DIR
-        cat > "$INSTALL_DIR/wocli" <<WRAPPER
+        # Keep the Linux runtime and its $ORIGIN/lib in a private directory
+        # per launcher, so custom installs cannot remove each other's files.
+        mkdir -p -- "$PAYLOAD"
+        cp -R "$extract_dir/." "$PAYLOAD/"
+        chmod +x "$PAYLOAD/wocli"
+        cat > "$INSTALL_DIR/wocli" <<'WRAPPER'
 #!/bin/sh
-exec "$share_dir/wocli" "\$@"
+exec "$(dirname -- "$0")/.wocli-music/wocli" "$@"
 WRAPPER
         chmod +x "$INSTALL_DIR/wocli"
     fi
 
-    success "wocli-music ${TAG} 已成功安装至: $INSTALL_DIR/wocli"
-
-    # Verify installation
-    if [ -x "$INSTALL_DIR/wocli" ]; then
-        local ver
-        ver=$("$INSTALL_DIR/wocli" --version 2>/dev/null || true)
-        if [ -n "$ver" ]; then
-            printf "版本信息: %s\n" "$ver"
+    {
+        printf 'wocli-install-v1-%s\n%s\n%s\n' "$(uname -s)" "$INSTALL_DIR" "$CREATED_DIR"
+        if [ -d "$PAYLOAD" ]; then
+            (cd "$extract_dir" && find . -depth -mindepth 1 -print | sed 's|^\./|.wocli-music/|')
         fi
-    fi
+    } > "$MANIFEST"
+
+    local ver
+    ver=$("$INSTALL_DIR/wocli" --version) || error "安装后启动失败"
+    [ "$ver" = "$candidate_version" ] || error "安装后版本校验失败"
+    success "wocli-music ${TAG} 已成功安装至: $INSTALL_DIR/wocli"
 
     # Check PATH
     case ":$PATH:" in

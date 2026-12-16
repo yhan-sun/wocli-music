@@ -12,7 +12,7 @@ param (
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $Repo = "yhan-sun/wocli-music"
-$DefaultTag = "v0.4.16"
+$DefaultTag = "v0.4.17"
 $DownloadBase = if ($env:WOCLI_DOWNLOAD_BASE) { $env:WOCLI_DOWNLOAD_BASE.TrimEnd('/') } else { "https://wocli.yhan.fun" }
 if ($DownloadBase -eq 'github') {
     $DownloadBase = "https://github.com/$Repo"
@@ -110,30 +110,34 @@ wocli-music 官方 Windows 安装脚本
 }
 
 # 卸载逻辑
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+$manifest = Join-Path $InstallDir '.wocli-install.json'
+$owned = $null
+if (Test-Path -LiteralPath $manifest) {
+    $owned = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
+    if ($owned.Directory -ine $InstallDir -or $owned.Schema -ne 1) { throw '安装清单与目录不匹配' }
+}
 if ($Uninstall) {
-    Write-Info "正在卸载 wocli-music..."
-
-    $exePath = Join-Path $InstallDir "wocli.exe"
-    if (Test-Path $exePath) {
-        try {
-            Write-Info "正在停止后台播放服务..."
-            & $exePath daemon stop 2>$null
-        } catch {}
+    if (!$owned) { Write-Host '未找到安装清单，已保留文件与 PATH'; exit 0 }
+    $exePath = Join-Path $InstallDir 'wocli.exe'
+    if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+        if ((Get-FileHash -LiteralPath $exePath).Hash -ne $owned.Hash) { throw '文件已被替换，取消卸载' }
+        & $exePath tray stop
+        & $exePath daemon stop
+        if ($LASTEXITCODE -ne 0) { throw '后台未退出' }
+        Remove-Item -LiteralPath $exePath -Force
     }
-
-    if (Test-Path $InstallDir) {
-        Remove-Item -Recurse -Force $InstallDir
-        Write-Success "已删除安装目录: $InstallDir"
+    if ($owned.AddedPath -eq $true) {
+        $update = Get-WocliPathUpdate -UserPath ([Environment]::GetEnvironmentVariable("Path", "User")) -ProcessPath $env:Path -Directory $InstallDir -Remove
+        [Environment]::SetEnvironmentVariable("Path", $update.UserPath, "User")
+        $env:Path = $update.ProcessPath
+        Send-EnvironmentChange
     }
-
-    $pathUpdate = Get-WocliPathUpdate -UserPath ([Environment]::GetEnvironmentVariable("Path", "User")) -ProcessPath $env:Path -Directory $InstallDir -Remove
-    [Environment]::SetEnvironmentVariable("Path", $pathUpdate.UserPath, "User")
-    $env:Path = $pathUpdate.ProcessPath
-    Send-EnvironmentChange
-    Write-Success "已从用户和当前终端 PATH 中移除安装目录"
-
-    Write-Success "wocli-music 已成功卸载。"
-    Write-Host "`n注意：你的曲库数据与设置保存在 $env:APPDATA\wocli-music 中，如需彻底清理可手动删除该目录。`n"
+    Remove-Item -LiteralPath $manifest
+    if ($owned.Created -eq $true -and !(Get-ChildItem -LiteralPath $InstallDir -Force)) {
+        [IO.Directory]::Delete($InstallDir)
+    }
+    Write-Success '已卸载，曲库与设置已保留'
     exit 0
 }
 
@@ -203,6 +207,7 @@ try {
     }
 
     Write-Info "正在解压安装..."
+    $created = !(Test-Path -LiteralPath $InstallDir)
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Expand-Archive -Path $zipPath -DestinationPath $tempDir -Force
 
@@ -215,17 +220,16 @@ try {
     }
 
     $unpackedDir = Join-Path $tempDir "wocli-music-$cleanVer-$platform"
-    if (Test-Path $unpackedDir) {
-        Copy-Item -Path "$unpackedDir\*" -Destination $InstallDir -Recurse -Force
-    } else {
-        Copy-Item -Path "$tempDir\*" -Destination $InstallDir -Recurse -Force
-    }
-
+    $source = if (Test-Path $unpackedDir) { $unpackedDir } else { $tempDir }
     $binPath = Join-Path $InstallDir "wocli.exe"
-    if (-not (Test-Path $binPath)) {
-        Write-Err "未找到解压后的可执行文件 wocli.exe"
-    }
-
+    $candidate = Join-Path $source 'wocli.exe'
+    if (!(Test-Path -LiteralPath $candidate -PathType Leaf)) { throw '缺少 wocli.exe' }
+    Copy-Item -LiteralPath $candidate -Destination $binPath -Force
+    $userEntries = [Environment]::GetEnvironmentVariable("Path", "User") -split ';'
+    $added = !($userEntries | Where-Object { $_ -and (Get-NormalizedPathEntry $_) -ieq (Get-NormalizedPathEntry $InstallDir) })
+    if ($owned) { $created = $owned.Created; $added = $owned.AddedPath }
+    @{ Schema=1; Directory=$InstallDir; AddedPath=$added; Created=$created; Hash=(Get-FileHash -LiteralPath $binPath).Hash } |
+        ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding UTF8
     # Update this shell even when the persistent user PATH already contains the directory.
     $pathUpdate = Get-WocliPathUpdate -UserPath ([Environment]::GetEnvironmentVariable("Path", "User")) -ProcessPath $env:Path -Directory $InstallDir
     [Environment]::SetEnvironmentVariable("Path", $pathUpdate.UserPath, "User")
