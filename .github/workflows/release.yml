@@ -102,7 +102,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/native"
           if [ "$RUNNER_OS" = Windows ]; then
-            unzip "dist/wocli-music-${VERSION}-${TARGET_PLATFORM}.zip" -d "$RUNNER_TEMP/native"
+            python3 -m zipfile -e "dist/wocli-music-${VERSION}-${TARGET_PLATFORM}.zip" "$RUNNER_TEMP/native"
             python3 scripts/smoke_binary.py "$RUNNER_TEMP/native/wocli-music-${VERSION}-${TARGET_PLATFORM}/wocli.exe"
           else
             tar -xzf "dist/wocli-music-${VERSION}-${TARGET_PLATFORM}.tar.gz" -C "$RUNNER_TEMP/native"
