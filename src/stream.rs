@@ -195,6 +195,21 @@ pub struct StreamHandle {
     pub cache_path: PathBuf,
 }
 
+/// Streaming connections must stay open for as long as data keeps arriving.
+/// An overall request deadline would terminate a healthy slow download, so use
+/// per-operation limits instead: connect/write are bounded and a read fails
+/// only after the peer has been silent for the idle timeout.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) fn streaming_agent(direct: bool, idle_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(!direct)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(10))
+        .timeout_read(idle_timeout)
+        .build()
+}
+
 pub fn start_stream(
     agent: &ureq::Agent,
     url: &str,
@@ -248,61 +263,75 @@ pub(crate) fn start_stream_buffered(
             .unwrap_or_default()
             .as_nanos()
     ));
-    let response = agent
-        .get(url)
-        .timeout(Duration::from_secs(120))
-        .set(
-            "User-Agent",
-            "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0; .NET CLR 1.1.4322)",
-        )
-        .call()
-        .map_err(|e| Error::coded("network", format!("网络连接失败: {e}")))?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(Error::coded("cancelled", "已取消"));
-    }
-    let status = response.status();
-    if status != 200 && status != 206 {
-        return Err(Error::coded("network", format!("HTTP 请求失败 ({status})")));
-    }
-    let content_length = response
-        .header("Content-Length")
-        .and_then(|h| h.parse::<u64>().ok());
-    let range_total = if status == 206 {
-        let (start, end, total) =
-            crate::provider::kuwo::range(response.header("Content-Range").unwrap_or_default())
-                .ok_or_else(|| Error::coded("incomplete_audio", "服务器返回错误分块"))?;
-        if start != 0 || end.checked_add(1) != Some(total) {
-            return Err(Error::coded("incomplete_audio", "服务器仅返回部分音频"));
-        }
-        Some(total)
-    } else {
-        None
-    };
-    if range_total.is_some_and(|total| content_length.is_some_and(|len| len != total)) {
-        return Err(Error::coded("incomplete_audio", "服务器返回错误分块长度"));
-    }
-    let actual_total = range_total.or(content_length).unwrap_or(total_size);
-    if total_size > 0 && actual_total > 0 && (actual_total as f64) < total_size as f64 * 0.8 {
-        return Err(Error::coded(
-            "incomplete_audio",
-            "服务器返回试听或不完整音频",
-        ));
-    }
-    let expected_md5 = response
-        .header("X-COS-META-MD5")
-        .or_else(|| response.header("Content-MD5"))
-        .map(str::to_string);
-    let coord = Arc::new(StreamCoord::new(actual_total));
+    let coord = Arc::new(StreamCoord::new(total_size));
     let coord_worker = coord.clone();
     let cache_worker_path = cache_path.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let cancel_wait = cancelled.clone();
+    let agent = agent.clone();
+    let url = url.to_string();
     thread::Builder::new()
         .name("wocli-stream-download".into())
         .spawn(move || {
             let _connection = connection;
             let mut ready = false;
+            let cancelled = cancelled.clone();
+            let ready_worker = ready_tx.clone();
             let result = (|| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(Error::coded("cancelled", "已取消"));
+                }
+                // Keep the blocking handshake on this dedicated thread. The
+                // caller waits on ready_rx and can give up immediately when
+                // cancellation is requested, without tying up a pool worker.
+                let response = agent
+                    .get(&url)
+                    .set(
+                        "User-Agent",
+                        "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0; .NET CLR 1.1.4322)",
+                    )
+                    .call()
+                    .map_err(|e| Error::coded("network", format!("网络连接失败: {e}")))?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(Error::coded("cancelled", "已取消"));
+                }
+                let status = response.status();
+                if status != 200 && status != 206 {
+                    return Err(Error::coded("network", format!("HTTP 请求失败 ({status})")));
+                }
+                let content_length = response
+                    .header("Content-Length")
+                    .and_then(|h| h.parse::<u64>().ok());
+                let range_total = if status == 206 {
+                    let (start, end, total) = crate::provider::kuwo::range(
+                        response.header("Content-Range").unwrap_or_default(),
+                    )
+                    .ok_or_else(|| Error::coded("incomplete_audio", "服务器返回错误分块"))?;
+                    if start != 0 || end.checked_add(1) != Some(total) {
+                        return Err(Error::coded("incomplete_audio", "服务器仅返回部分音频"));
+                    }
+                    Some(total)
+                } else {
+                    None
+                };
+                if range_total.is_some_and(|total| content_length.is_some_and(|len| len != total)) {
+                    return Err(Error::coded("incomplete_audio", "服务器返回错误分块长度"));
+                }
+                let actual_total = range_total.or(content_length).unwrap_or(total_size);
+                if total_size > 0
+                    && actual_total > 0
+                    && (actual_total as f64) < total_size as f64 * 0.8
+                {
+                    return Err(Error::coded(
+                        "incomplete_audio",
+                        "服务器返回试听或不完整音频",
+                    ));
+                }
+                coord_worker.total.store(actual_total, Ordering::Release);
+                let expected_md5 = response
+                    .header("X-COS-META-MD5")
+                    .or_else(|| response.header("Content-MD5"))
+                    .map(str::to_string);
                 let mut file = OpenOptions::new()
                     .create_new(true)
                     .write(true)
@@ -366,8 +395,22 @@ pub(crate) fn start_stream_buffered(
                     }
                 }
                 file.flush()?;
+                if cancelled.load(Ordering::Relaxed)
+                    || coord_worker.cancelled.load(Ordering::Relaxed)
+                {
+                    return Err(Error::coded("cancelled", "已取消"));
+                }
                 coord_worker.total.store(downloaded, Ordering::Release);
                 coord_worker.mark_completed(downloaded);
+                drop(reader);
+                drop(file);
+                // The consumer may have failed to decode and abandoned the
+                // file just as the transfer reached EOF. Do not leak it.
+                if cancelled.load(Ordering::Relaxed)
+                    || coord_worker.cancelled.load(Ordering::Relaxed)
+                {
+                    return Err(Error::coded("cancelled", "已取消"));
+                }
                 on_buffer(downloaded, downloaded);
                 Ok(downloaded)
             })();
@@ -384,11 +427,11 @@ pub(crate) fn start_stream_buffered(
                     } else {
                         coord_worker.mark_failed();
                     }
-                    let _ = std::fs::remove_file(cache_worker_path);
+                    let _ = std::fs::remove_file(&cache_worker_path);
                     if ready {
                         on_complete(Err(error));
                     } else {
-                        let _ = ready_tx.send(Err(error));
+                        let _ = ready_worker.send(Err(error));
                     }
                 }
             }
@@ -625,7 +668,7 @@ mod regression_tests {
     }
 
     #[test]
-    fn inherited_short_request_deadline_does_not_cut_off_streaming() {
+    fn streaming_idle_timeout_does_not_cut_off_a_steady_slow_response() {
         let dir = tempfile::tempdir().unwrap();
         let body = test_wav(30);
         let total = body.len();
@@ -636,15 +679,16 @@ mod regression_tests {
                 body.len()
             )
             .unwrap();
-            s.write_all(&body[..300000]).unwrap();
-            thread::sleep(Duration::from_millis(150));
-            s.write_all(&body[300000..]).unwrap();
+            // Each gap is shorter than the idle timeout, but the whole transfer
+            // lasts longer than it. A request-wide deadline would kill this
+            // healthy stream even though every read is making progress.
+            for chunk in body.chunks(32 * 1024) {
+                let _ = s.write_all(chunk);
+                thread::sleep(Duration::from_millis(25));
+            }
         });
         let (tx, rx) = mpsc::channel();
-        let agent = ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .timeout(Duration::from_millis(80))
-            .build();
+        let agent = streaming_agent(false, Duration::from_millis(60));
         let handle = start_stream(
             &agent,
             &url,
@@ -658,11 +702,80 @@ mod regression_tests {
         )
         .unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(),
             total as u64
         );
         assert!(handle.coord.completed.load(Ordering::Acquire));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_peer_is_reported_as_a_network_failure_and_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = test_wav(30);
+        let total = body.len();
+        let (url, server) = serve(move |mut s| {
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            let _ = s.write_all(&body[..40000]);
+            thread::sleep(Duration::from_millis(200));
+            let _ = s.write_all(&body[40000..]);
+        });
+        let agent = streaming_agent(false, Duration::from_millis(60));
+        let result = start_stream(
+            &agent,
+            &url,
+            total as u64,
+            dir.path().join("cache"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            |_| {},
+        );
+        assert_eq!(result.err().unwrap().code, "network");
+        server.join().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancelling_during_the_http_handshake_returns_without_waiting_for_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (url, server) = serve(move |mut _s| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancelled.clone();
+        let path = dir.path().join("cancel-handshake");
+        let (tx, rx) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let agent = streaming_agent(false, Duration::from_secs(2));
+            let result = start_stream(&agent, &url, 0, path, cancel_worker, |_, _| {}, |_| {});
+            let _ = tx.send(result.err().map(|error| error.code));
+        });
+        // The helper has read the request but deliberately sends no headers.
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+            Some("cancelled".into())
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        caller.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&cancelled) != 1 {
+            assert!(Instant::now() < deadline, "handshake worker did not exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
     #[test]
     fn cancelling_prebuffer_releases_the_caller_and_cleans_the_partial_file() {

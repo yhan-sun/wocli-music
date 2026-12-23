@@ -18,6 +18,17 @@ fn artists(value: &str) -> Vec<String> {
     values.dedup();
     values
 }
+fn identity(title: &str, artist: &str) -> Option<(String, Vec<String>)> {
+    let title = normalized(title);
+    if title.is_empty() {
+        return None;
+    }
+    let artists = artists(artist);
+    if artists.is_empty() {
+        return None;
+    }
+    Some((title, artists))
+}
 fn compatible(entry: &Entry, track: &Track) -> bool {
     // Retain version qualifiers (Live, instrumental, remaster, cover) in title comparison.
     !normalized(&entry.title).is_empty()
@@ -27,6 +38,44 @@ fn compatible(entry: &Entry, track: &Track) -> bool {
         && (entry.duration <= 0.0
             || track.duration <= 0.0
             || (entry.duration - track.duration).abs() <= 5.0)
+}
+/// Normalized lookup tables for a library, built once per resolve/import.
+/// Matching used to re-normalize both sides for every entry × known track pair.
+struct KnownIndex {
+    by_id: HashMap<String, usize>,
+    by_identity: HashMap<(String, Vec<String>), Vec<usize>>,
+}
+impl KnownIndex {
+    fn new(known: &[Track]) -> Self {
+        let mut by_id = HashMap::with_capacity(known.len());
+        let mut by_identity: HashMap<(String, Vec<String>), Vec<usize>> =
+            HashMap::with_capacity(known.len());
+        for (i, track) in known.iter().enumerate() {
+            by_id.entry(track.id.clone()).or_insert(i);
+            if let Some(key) = identity(&track.title, &track.artist) {
+                by_identity.entry(key).or_default().push(i);
+            }
+        }
+        Self { by_id, by_identity }
+    }
+    fn cached_matches(&self, entry: &Entry, known: &[Track]) -> Vec<Track> {
+        let Some(key) = identity(&entry.title, &entry.artist) else {
+            return Vec::new();
+        };
+        let Some(indices) = self.by_identity.get(&key) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .map(|i| &known[*i])
+            .filter(|track| {
+                entry.duration <= 0.0
+                    || track.duration <= 0.0
+                    || (entry.duration - track.duration).abs() <= 5.0
+            })
+            .cloned()
+            .collect()
+    }
 }
 fn candidates(entry: &mut Entry, tracks: Vec<Track>) {
     let mut seen = HashSet::new();
@@ -89,9 +138,10 @@ fn local(entry: &mut Entry) {
         }
     }
 }
-fn resolve_one(
+fn resolve_one_indexed(
     mut entry: Entry,
     known: &[Track],
+    index: &KnownIndex,
     provider: Option<&Provider>,
     retry: bool,
 ) -> Entry {
@@ -133,9 +183,10 @@ fn resolve_one(
     entry.candidates.clear();
     if entry.source == "kw" {
         if let Ok(target_id) = normalize_id(&entry.id) {
-            let direct = known
-                .iter()
-                .find(|t| t.id == target_id)
+            let direct = index
+                .by_id
+                .get(&target_id)
+                .map(|i| &known[*i])
                 .cloned()
                 .or_else(|| provider.and_then(|p| p.details(&entry.id).ok()));
             if let Some(track) = direct {
@@ -148,11 +199,7 @@ fn resolve_one(
             }
         }
     }
-    let cached = known
-        .iter()
-        .filter(|t| compatible(&entry, t))
-        .cloned()
-        .collect();
+    let cached = index.cached_matches(&entry, known);
     candidates(&mut entry, cached);
     if entry.status == MatchState::Matched {
         return entry;
@@ -174,6 +221,11 @@ fn resolve_one(
     }
     entry
 }
+#[cfg(test)]
+fn resolve_one(entry: Entry, known: &[Track], provider: Option<&Provider>, retry: bool) -> Entry {
+    let index = KnownIndex::new(known);
+    resolve_one_indexed(entry, known, &index, provider, retry)
+}
 /// All network work finishes before a caller starts its database transaction.
 /// At most four requests run at once; cancellation prevents any subsequent commit.
 #[derive(Clone, Copy, Default)]
@@ -192,6 +244,7 @@ pub fn resolve(
 ) -> Result<()> {
     list.validate()?;
     let settings = paths.settings()?;
+    let index = KnownIndex::new(known);
     let input = &list.entries;
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -211,7 +264,8 @@ pub fn resolve(
     }
     std::thread::scope(|scope| {
         for _ in 0..4.min(jobs.len()) {
-            let (jobs, next, done, results, progress) = (&jobs, &next, &done, &results, &progress);
+            let (jobs, next, done, results, progress, index) =
+                (&jobs, &next, &done, &results, &progress, &index);
             scope.spawn(move || {
                 let provider = (!options.offline).then(|| {
                     Provider::with_sources(options.direct || settings.direct, paths.home.clone())
@@ -224,8 +278,13 @@ pub fn resolve(
                     let Some(&i) = jobs.get(n) else {
                         break;
                     };
-                    let entry =
-                        resolve_one(input[i].clone(), known, provider.as_ref(), options.retry);
+                    let entry = resolve_one_indexed(
+                        input[i].clone(),
+                        known,
+                        index,
+                        provider.as_ref(),
+                        options.retry,
+                    );
                     results.lock().unwrap()[n] = Some(entry);
                     progress(done.fetch_add(1, Ordering::Relaxed) + 1, jobs.len());
                 }
@@ -299,5 +358,74 @@ mod tests {
                 .id,
             "2"
         );
+    }
+    #[test]
+    fn identity_index_matches_the_linear_compatibility_rules() {
+        let known = vec![
+            Track {
+                id: "a".into(),
+                title: "歌".into(),
+                artist: "甲 / 乙".into(),
+                duration: 240.,
+                ..Track::default()
+            },
+            Track {
+                id: "b".into(),
+                title: "歌 (Live)".into(),
+                artist: "甲".into(),
+                duration: 240.,
+                ..Track::default()
+            },
+            Track {
+                id: "c".into(),
+                title: "歌".into(),
+                artist: "甲".into(),
+                duration: 250.,
+                ..Track::default()
+            },
+            Track {
+                id: "d".into(),
+                title: " 歌 ".into(),
+                artist: "乙、甲".into(),
+                duration: 244.,
+                ..Track::default()
+            },
+            Track {
+                id: "e".into(),
+                title: "另一首".into(),
+                artist: "甲".into(),
+                duration: 240.,
+                ..Track::default()
+            },
+        ];
+        let index = KnownIndex::new(&known);
+        for (title, artist, duration) in [
+            ("歌", "甲/乙", 240.),
+            ("歌", "乙、甲", 0.),
+            ("歌", "甲", 243.),
+            ("歌", "丙", 240.),
+            ("歌", "", 240.),
+            ("歌 (Live)", "甲", 240.),
+            ("另一首", "甲", 239.),
+            ("不存在", "甲", 240.),
+        ] {
+            let probe = Entry {
+                title: title.into(),
+                artist: artist.into(),
+                duration,
+                ..Entry::default()
+            };
+            let expected: Vec<_> = known
+                .iter()
+                .filter(|track| compatible(&probe, track))
+                .map(|track| track.id.clone())
+                .collect();
+            let actual: Vec<_> = index
+                .cached_matches(&probe, &known)
+                .into_iter()
+                .map(|track| track.id)
+                .collect();
+            assert_eq!(actual, expected, "{title} / {artist} / {duration}");
+        }
     }
 }

@@ -93,6 +93,122 @@ pub struct Status {
     pub audio_device: String,
     pub theme: String,
     pub gapless: bool,
+    pub session: String,
+    pub queue_revision: u64,
+    pub lyrics_revision: u64,
+    pub downloads_revision: u64,
+}
+/// Poll-sized state independent of queue, download history and lyric length.
+/// TUI/托盘/MCP 可只取这部分，再按 revision 拉取变化的大对象。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightStatus {
+    pub track: Option<Track>,
+    pub index: usize,
+    pub phase: String,
+    pub position: f64,
+    pub duration: f64,
+    pub quality: String,
+    pub requested_quality: String,
+    pub default_quality: String,
+    pub volume: u8,
+    pub mode: String,
+    pub liked: bool,
+    pub error: String,
+    pub error_code: String,
+    pub error_details: Vec<String>,
+    pub retry_attempt: u8,
+    pub source: String,
+    pub source_failures: Vec<String>,
+    pub lyrics_status: String,
+    pub lyrics_error: String,
+    pub lyric_offset: i64,
+    pub received: u64,
+    pub total: u64,
+    pub lyrics_bar: bool,
+    pub lyrics_bar_position: String,
+    pub tray: bool,
+    pub boss: bool,
+    pub buffering: bool,
+    pub spectrum: [f32; 8],
+    pub buffered_seconds: f64,
+    pub buffer_underruns: u64,
+    pub audio_device: String,
+    pub theme: String,
+    pub gapless: bool,
+    pub session: String,
+    pub queue_revision: u64,
+    pub queue_length: usize,
+    pub lyrics_revision: u64,
+    pub downloads_revision: u64,
+    pub downloads_count: usize,
+    pub downloads_pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<String>,
+}
+impl LightStatus {
+    /// Apply poll-sized fields while preserving the cached heavy objects.
+    pub fn apply_to(self, state: &mut Status) {
+        state.track = self.track;
+        state.index = self.index;
+        state.phase = self.phase;
+        state.position = self.position;
+        state.duration = self.duration;
+        state.quality = self.quality;
+        state.requested_quality = self.requested_quality;
+        state.default_quality = self.default_quality;
+        state.volume = self.volume;
+        state.mode = self.mode;
+        state.liked = self.liked;
+        state.error = self.error;
+        state.error_code = self.error_code;
+        state.error_details = self.error_details;
+        state.retry_attempt = self.retry_attempt;
+        state.source = self.source;
+        state.source_failures = self.source_failures;
+        state.lyrics_status = self.lyrics_status;
+        state.lyrics_error = self.lyrics_error;
+        state.lyric_offset = self.lyric_offset;
+        state.received = self.received;
+        state.total = self.total;
+        state.lyrics_bar = self.lyrics_bar;
+        state.lyrics_bar_position = self.lyrics_bar_position;
+        state.tray = self.tray;
+        state.boss = self.boss;
+        state.buffering = self.buffering;
+        state.spectrum = self.spectrum;
+        state.buffered_seconds = self.buffered_seconds;
+        state.buffer_underruns = self.buffer_underruns;
+        state.audio_device = self.audio_device;
+        state.theme = self.theme;
+        state.gapless = self.gapless;
+        state.session = self.session;
+        state.queue_revision = self.queue_revision;
+        state.lyrics_revision = self.lyrics_revision;
+        state.downloads_revision = self.downloads_revision;
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueSnapshot {
+    pub session: String,
+    pub revision: u64,
+    pub tracks: Vec<Track>,
+    pub index: usize,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsSnapshot {
+    pub session: String,
+    pub revision: u64,
+    pub text: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadsSnapshot {
+    pub session: String,
+    pub revision: u64,
+    pub jobs: Vec<Job>,
 }
 pub struct PreloadedTrack {
     pub index: usize,
@@ -139,6 +255,24 @@ struct JobControl {
     cancelled: Arc<AtomicBool>,
     serial: u64,
 }
+/// Owns a preloaded audio file until it is safely attached to a PreparedTrack.
+/// Every early return (decode error, cancellation, malformed audio) removes it.
+struct PreloadCache(Option<PathBuf>);
+impl PreloadCache {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+    fn take(mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+impl Drop for PreloadCache {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 struct Service {
     paths: Paths,
     store: Store,
@@ -163,6 +297,9 @@ struct Service {
     lyric_error: String,
     lyric_serial: u64,
     lyric_session: u128,
+    queue_revision: u64,
+    lyrics_revision: u64,
+    downloads_revision: u64,
     widget_config_path: Option<PathBuf>,
     lyric_cancelled: Arc<AtomicBool>,
     generation: u64,
@@ -237,6 +374,9 @@ impl Service {
             lyric_error: String::new(),
             lyric_serial: 0,
             lyric_session: rand::random(),
+            queue_revision: 1,
+            lyrics_revision: 1,
+            downloads_revision: 1,
             widget_config_path: crate::widgets::config_path().ok(),
             lyric_cancelled: Arc::new(AtomicBool::new(false)),
             generation: 0,
@@ -275,6 +415,97 @@ impl Service {
     }
     fn current(&self) -> Option<&Track> {
         self.queue.get(self.index)
+    }
+    fn session_id(&self) -> String {
+        format!("{:032x}", self.lyric_session)
+    }
+    fn bump_queue(&mut self) {
+        self.queue_revision = self.queue_revision.wrapping_add(1);
+    }
+    fn bump_lyrics(&mut self) {
+        self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
+    }
+    fn bump_downloads(&mut self) {
+        self.downloads_revision = self.downloads_revision.wrapping_add(1);
+    }
+    fn replace_lyrics(&mut self, text: String) {
+        self.lyric_text = text;
+        self.bump_lyrics();
+    }
+    fn light_status(&self, include_lyrics: bool) -> LightStatus {
+        let track = self.current().cloned();
+        let duration = if self.player.duration() > 0. {
+            self.player.duration()
+        } else {
+            track.as_ref().map(|v| v.duration).unwrap_or(0.)
+        };
+        LightStatus {
+            liked: track
+                .as_ref()
+                .is_some_and(|v| self.store.is_favorite(&v.id)),
+            track,
+            index: self.index,
+            phase: self.phase.clone(),
+            position: self.player.position(),
+            duration,
+            quality: self.quality.clone(),
+            requested_quality: self.requested_quality.clone(),
+            default_quality: self.settings.quality.clone(),
+            volume: self.settings.volume,
+            mode: self.settings.mode.clone(),
+            lyrics_bar: self.settings.lyrics_bar,
+            lyrics_bar_position: self.settings.lyrics_bar_position.clone(),
+            tray: self.settings.tray,
+            boss: self.boss,
+            buffering: self.phase == "playing" && self.player.buffering(),
+            spectrum: if self.phase == "playing" && !self.boss {
+                self.player
+                    .spectrum()
+                    .map(|v| v * self.settings.volume as f32 / 100.)
+            } else {
+                [0.; 8]
+            },
+            buffered_seconds: self.player.buffered_seconds(),
+            buffer_underruns: self.player.underruns(),
+            audio_device: self
+                .player
+                .stream_device_name()
+                .unwrap_or_default()
+                .to_string(),
+            theme: self.settings.theme.clone(),
+            gapless: self.settings.gapless,
+            error: self
+                .error
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            error_code: self
+                .error
+                .as_ref()
+                .map(|e| e.code.clone())
+                .unwrap_or_default(),
+            error_details: self
+                .error
+                .as_ref()
+                .map(|e| e.details.clone())
+                .unwrap_or_default(),
+            lyrics_status: self.lyric_status.clone(),
+            lyrics_error: self.lyric_error.clone(),
+            lyric_offset: self.settings.lyric_offset,
+            received: self.received,
+            total: self.total,
+            retry_attempt: self.retry_attempt,
+            source: self.current_source.clone(),
+            source_failures: self.source_failures.clone(),
+            session: self.session_id(),
+            queue_revision: self.queue_revision,
+            queue_length: self.queue.len(),
+            lyrics_revision: self.lyrics_revision,
+            downloads_revision: self.downloads_revision,
+            downloads_count: self.jobs.len(),
+            downloads_pending: self.jobs.iter().filter(|job| job.is_pending()).count(),
+            lyrics: include_lyrics.then(|| self.lyric_text.clone()),
+        }
     }
     fn status(&self) -> Status {
         let track = self.current().cloned();
@@ -344,6 +575,10 @@ impl Service {
             source: self.current_source.clone(),
             source_failures: self.source_failures.clone(),
             downloads: self.jobs.clone(),
+            session: self.session_id(),
+            queue_revision: self.queue_revision,
+            lyrics_revision: self.lyrics_revision,
+            downloads_revision: self.downloads_revision,
         }
     }
     // The system component needs one current line, not the queue, download
@@ -497,12 +732,13 @@ impl Service {
             self.settings.direct || self.direct_override,
             self.paths.home.clone(),
         );
-        self.lyric_text = self.store.lyric(&track.id)?;
-        self.lyric_lines = lyrics::parse(&self.lyric_text);
+        let saved_lyrics = self.store.lyric(&track.id)?;
+        self.lyric_lines = lyrics::parse(&saved_lyrics);
         if self.lyric_lines.is_empty() {
-            self.lyric_text.clear();
+            self.replace_lyrics(String::new());
             self.start_lyrics();
         } else {
+            self.replace_lyrics(saved_lyrics);
             self.lyric_status = "ready".into();
             self.lyric_error.clear();
         }
@@ -556,7 +792,7 @@ impl Service {
                                     }
                                 };
                                 match crate::stream::start_stream_buffered(
-                                    provider.agent(),
+                                    provider.stream_agent(),
                                     &stream.url,
                                     stream.size,
                                     track.duration,
@@ -647,6 +883,7 @@ impl Service {
             let favs = self.store.favorites().unwrap_or_default();
             if !favs.is_empty() {
                 self.queue = favs;
+                self.bump_queue();
                 self.index = 0;
                 self.shuffle.reset(self.queue.len(), self.index);
                 return self.begin(0, self.settings.quality.clone());
@@ -724,17 +961,18 @@ impl Service {
             if let Some(track) = self.current() {
                 let _ = self.store.save_lyric(&track.id, &text);
             }
-            self.lyric_text = text;
-            self.lyric_lines = lyrics::parse(&self.lyric_text);
+            self.lyric_lines = lyrics::parse(&text);
+            self.replace_lyrics(text);
             self.lyric_status = "ready".into();
             self.lyric_error.clear();
         } else if let Some(track) = self.current() {
-            self.lyric_text = self.store.lyric(&track.id).unwrap_or_default();
-            self.lyric_lines = lyrics::parse(&self.lyric_text);
+            let saved_lyrics = self.store.lyric(&track.id).unwrap_or_default();
+            self.lyric_lines = lyrics::parse(&saved_lyrics);
             if self.lyric_lines.is_empty() {
-                self.lyric_text.clear();
+                self.replace_lyrics(String::new());
                 self.start_lyrics();
             } else {
+                self.replace_lyrics(saved_lyrics);
                 self.lyric_status = "ready".into();
                 self.lyric_error.clear();
             }
@@ -836,7 +1074,7 @@ impl Service {
                 return;
             }
             let result = (|| -> Result<PreloadedTrack> {
-                let mut resolved_lyrics = store_lyric;
+                let resolved_lyrics = store_lyric;
                 let (input, cache_path, stream_quality, stream_source) = if !track.path.is_empty() {
                     let path = PathBuf::from(&track.path);
                     let hint = path
@@ -861,16 +1099,13 @@ impl Service {
                     if cancelled.load(Ordering::Relaxed) {
                         return Err(Error::coded("cancelled", "已取消"));
                     }
-                    if resolved_lyrics.is_none() {
-                        if let Ok(l) = provider.lyrics(&track) {
-                            resolved_lyrics = Some(l);
-                        }
-                    }
+                    // Audio is prepared first. Missing lyrics are fetched by
+                    // start_lyrics() after handoff, never before this window.
                     let stream_res = if stream.url.starts_with("http://")
                         || stream.url.starts_with("https://")
                     {
                         crate::stream::start_stream_buffered(
-                            provider.agent(),
+                            provider.stream_agent(),
                             &stream.url,
                             stream.size,
                             track.duration,
@@ -904,22 +1139,17 @@ impl Service {
                     };
                     (input, cache_path, stream.quality, source)
                 };
-                if cancelled.load(Ordering::Relaxed) {
-                    if let Some(path) = &cache_path {
-                        let _ = fs::remove_file(path);
-                    }
-                    return Err(Error::coded("cancelled", "已取消"));
-                }
-                let prepared = input.prepare(&track, 0., cancelled.clone(), null)?;
-                Ok(PreloadedTrack {
+                prepare_preloaded(
                     index,
-                    quality: stream_quality,
-                    source: stream_source,
-                    audio_input: input,
-                    prepared,
-                    cache: cache_path,
-                    lyrics: resolved_lyrics,
-                })
+                    stream_quality,
+                    stream_source,
+                    input,
+                    &track,
+                    cache_path,
+                    null,
+                    cancelled.clone(),
+                    resolved_lyrics,
+                )
             })();
 
             match result {
@@ -1261,6 +1491,7 @@ impl Service {
             overwrite: request["force"].as_bool().unwrap_or(false),
             ..Default::default()
         });
+        self.bump_downloads();
         self.job_controls.insert(
             id.clone(),
             JobControl {
@@ -1294,6 +1525,7 @@ impl Service {
         });
         self.job_controls.retain(|id, _| !removed.contains(id));
         self.job_queue.retain(|id| !removed.contains(id));
+        self.bump_downloads();
     }
     fn kick_download(&mut self) {
         if self.job_active.is_some() {
@@ -1317,9 +1549,11 @@ impl Service {
         let id = job.id.clone();
         job.phase = "resolving".into();
         let job = job.clone();
+        self.bump_downloads();
         let Some(control) = self.job_controls.get(&id) else {
             self.jobs[index].phase = "error".into();
             self.jobs[index].error = "下载任务控制状态丢失".into();
+            self.bump_downloads();
             return;
         };
         let serial = control.serial;
@@ -1545,11 +1779,57 @@ impl Service {
         }
         match op {
             "lyrics_snapshot" => return Ok(self.lyrics_snapshot()),
-            "status" => {
+            "status" | "status_light" => {
                 if request["visualizer"].as_bool() == Some(true) {
                     self.player.set_visualizer(true);
                     self.visualizer_seen = Some(Instant::now());
                 }
+                if op == "status_light" {
+                    return Ok(serde_json::to_value(
+                        self.light_status(request["lyrics"].as_bool() == Some(true)),
+                    )?);
+                }
+            }
+            "queue_snapshot" => {
+                return Ok(serde_json::to_value(QueueSnapshot {
+                    session: self.session_id(),
+                    revision: self.queue_revision,
+                    tracks: self.queue.clone(),
+                    index: self.index,
+                })?);
+            }
+            "queue_page" => {
+                let offset = request["offset"].as_u64().unwrap_or(0);
+                let limit = request["limit"].as_u64().unwrap_or(20);
+                if offset > 100_000 || !(1..=100).contains(&limit) {
+                    return Err(Error::new("offset 应为 0–100000，limit 应为 1–100"));
+                }
+                let total = self.queue.len();
+                let start = (offset as usize).min(total);
+                let end = start.saturating_add(limit as usize).min(total);
+                let current_index = (total > 0).then(|| self.index.min(total - 1) + 1);
+                return Ok(json!({
+                    "items": self.queue[start..end],
+                    "offset": offset,
+                    "limit": limit,
+                    "total": total,
+                    "next_offset": (end < total).then_some(end),
+                    "current_index": current_index,
+                }));
+            }
+            "lyrics_snapshot_full" => {
+                return Ok(serde_json::to_value(LyricsSnapshot {
+                    session: self.session_id(),
+                    revision: self.lyrics_revision,
+                    text: self.lyric_text.clone(),
+                })?);
+            }
+            "downloads_snapshot" => {
+                return Ok(serde_json::to_value(DownloadsSnapshot {
+                    session: self.session_id(),
+                    revision: self.downloads_revision,
+                    jobs: self.jobs.clone(),
+                })?);
             }
             "play" => {
                 // Validate the entire replacement before changing the current
@@ -1574,6 +1854,21 @@ impl Service {
                 if index >= tracks.as_ref().unwrap_or(&self.queue).len() {
                     return Err(Error::new("队列序号无效"));
                 }
+                if tracks.is_none() {
+                    if let Some(value) = request.get("track_id") {
+                        let expected = value.as_str().ok_or_else(|| Error::new("歌曲 ID 无效"))?;
+                        if self
+                            .queue
+                            .get(index)
+                            .is_none_or(|track| track.id != expected)
+                        {
+                            return Err(Error::coded(
+                                "queue_changed",
+                                "队列已变化，请重新选择歌曲",
+                            ));
+                        }
+                    }
+                }
                 let quality = match request.get("quality").filter(|value| !value.is_null()) {
                     Some(value) => value.as_str().ok_or_else(|| Error::new("音质无效"))?,
                     None => &self.settings.quality,
@@ -1585,6 +1880,7 @@ impl Service {
                 if let Some(tracks) = tracks {
                     self.store.remember(&tracks)?;
                     self.queue = tracks;
+                    self.bump_queue();
                 }
                 self.boss_previous_phase = None;
                 self.direct_override = request["direct"].as_bool().unwrap_or(false);
@@ -1657,6 +1953,7 @@ impl Service {
                         let favs = self.store.favorites().unwrap_or_default();
                         if !favs.is_empty() {
                             self.queue = favs;
+                            self.bump_queue();
                             self.index = 0;
                             self.shuffle.reset(self.queue.len(), self.index);
                             self.begin(0, self.settings.quality.clone())?;
@@ -1779,6 +2076,20 @@ impl Service {
                 self.player.volume(settings.volume);
                 self.settings = settings;
             }
+            "volume_delta" => {
+                let delta = request["delta"]
+                    .as_i64()
+                    .filter(|delta| (-100..=100).contains(delta))
+                    .ok_or_else(|| Error::new("音量增量应为 -100–100 的整数"))?;
+                let volume = (i16::from(self.settings.volume) + delta as i16).clamp(0, 100) as u8;
+                if volume != self.settings.volume {
+                    let mut settings = self.settings.clone();
+                    settings.volume = volume;
+                    self.paths.save_settings(&settings)?;
+                    self.player.volume(volume);
+                    self.settings = settings;
+                }
+            }
             "like" => {
                 let track = if request["track"].is_object() {
                     serde_json::from_value(request["track"].clone())?
@@ -1798,6 +2109,7 @@ impl Service {
                 } else {
                     self.queue.extend(tracks);
                 }
+                self.bump_queue();
                 self.cancel_preload();
                 self.shuffle.reset(self.queue.len(), self.index);
                 self.persist()?;
@@ -1824,6 +2136,7 @@ impl Service {
                 let active = ["playing", "paused", "loading"].contains(&self.phase.as_str());
                 let paused = self.phase == "paused" || self.pause_after_load;
                 self.queue.remove(index);
+                self.bump_queue();
                 if index < self.index {
                     self.index -= 1;
                 }
@@ -1839,7 +2152,7 @@ impl Service {
                     }
                 }
                 if current && self.phase == "stopped" {
-                    self.lyric_text.clear();
+                    self.replace_lyrics(String::new());
                     self.lyric_lines.clear();
                     self.lyric_status = "idle".into();
                     self.lyric_error.clear();
@@ -1852,7 +2165,8 @@ impl Service {
                 self.boss_previous_phase = None;
                 self.stop();
                 self.queue.clear();
-                self.lyric_text.clear();
+                self.bump_queue();
+                self.replace_lyrics(String::new());
                 self.lyric_lines.clear();
                 self.lyric_status = "idle".into();
                 self.lyric_error.clear();
@@ -1900,6 +2214,7 @@ impl Service {
                     self.job_queue.retain(|queued| queued != id);
                     self.job_queue.push_back(id.into());
                 }
+                self.bump_downloads();
                 self.prune_download_history();
                 self.kick_download();
             }
@@ -2157,8 +2472,8 @@ impl Service {
                         if let Some(track) = self.current() {
                             let _ = self.store.save_lyric(&track.id, &text);
                         }
-                        self.lyric_text = text;
-                        self.lyric_lines = lyrics::parse(&self.lyric_text);
+                        self.lyric_lines = lyrics::parse(&text);
+                        self.replace_lyrics(text);
                         self.lyric_status = "ready".into();
                         self.lyric_error.clear();
                     }
@@ -2201,18 +2516,26 @@ impl Service {
                 }
             }
             Event::JobProgress(id, serial, received, total) => {
+                let mut updated = false;
                 if self
                     .job_controls
                     .get(&id)
                     .is_some_and(|c| c.serial == serial)
                 {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-                        job.received = received;
-                        job.total = total;
+                        if job.received != received || job.total != total {
+                            job.received = received;
+                            job.total = total;
+                            updated = true;
+                        }
                     }
+                }
+                if updated {
+                    self.bump_downloads();
                 }
             }
             Event::JobPhase(id, serial, phase, quality) => {
+                let mut updated = false;
                 if self
                     .job_controls
                     .get(&id)
@@ -2223,7 +2546,11 @@ impl Service {
                         if !quality.is_empty() {
                             job.quality = quality;
                         }
+                        updated = true;
                     }
+                }
+                if updated {
+                    self.bump_downloads();
                 }
             }
             Event::JobDone(id, serial, result) => {
@@ -2258,6 +2585,7 @@ impl Service {
                         }
                     }
                 }
+                self.bump_downloads();
                 self.prune_download_history();
                 self.kick_download();
             }
@@ -2285,6 +2613,46 @@ impl Service {
                     self.preloaded = Some(preloaded);
                 }
             }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn prepare_preloaded(
+    index: usize,
+    quality: String,
+    source: String,
+    input: AudioInput,
+    track: &Track,
+    cache_path: Option<PathBuf>,
+    null: bool,
+    cancelled: Arc<AtomicBool>,
+    lyrics: Option<String>,
+) -> Result<PreloadedTrack> {
+    let stream = input.stream.clone();
+    let cache = PreloadCache::new(cache_path);
+    if cancelled.load(Ordering::Relaxed) {
+        if let Some(coord) = &stream {
+            coord.mark_cancelled();
+        }
+        return Err(Error::coded("cancelled", "已取消"));
+    }
+    match input.prepare(track, 0., cancelled, null) {
+        Ok(prepared) => Ok(PreloadedTrack {
+            index,
+            quality,
+            source,
+            audio_input: input,
+            prepared,
+            cache: cache.take(),
+            lyrics,
+        }),
+        Err(error) => {
+            // Stop a still-running stream download before the guard removes
+            // its partial file. The download thread also cleans up on cancel.
+            if let Some(coord) = &stream {
+                coord.mark_cancelled();
+            }
+            Err(error)
         }
     }
 }
@@ -2351,18 +2719,25 @@ pub fn run(paths: Paths) -> Result<()> {
     let listening = quit.clone();
     let limiter = Arc::new(crate::pool::ConnectionLimiter::new(16));
 
+    #[cfg(windows)]
+    let wake_port: u16;
+    // A blocking accept wakes as soon as a client connects. The previous
+    // 15 ms WouldBlock sleep added that much latency to every local command.
+    // shutdown() connects once to this endpoint to wake the acceptor.
     #[cfg(unix)]
     let acceptor = {
         let listener = std::os::unix::net::UnixListener::bind(paths.socket())?;
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(paths.socket(), fs::Permissions::from_mode(0o600));
-        listener.set_nonblocking(true)?;
         let tx = tx.clone();
         let limiter_clone = limiter.clone();
         thread::spawn(move || {
             while !listening.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if listening.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         if let Some(guard) = limiter_clone.acquire() {
                             let tx = tx.clone();
@@ -2372,9 +2747,7 @@ pub fn run(paths: Paths) -> Result<()> {
                             });
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15))
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -2384,12 +2757,12 @@ pub fn run(paths: Paths) -> Result<()> {
     #[cfg(windows)]
     let acceptor = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
+        wake_port = listener.local_addr()?.port();
+        let port = wake_port;
         let token: String = (0..32)
             .map(|_| format!("{:02x}", rand::random::<u8>()))
             .collect();
         fs::write(paths.socket(), format!("{port}\n{token}\n"))?;
-        listener.set_nonblocking(true)?;
         let tx = tx.clone();
         let expected_token = token;
         let limiter_clone = limiter.clone();
@@ -2397,6 +2770,9 @@ pub fn run(paths: Paths) -> Result<()> {
             while !listening.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if listening.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         if let Some(guard) = limiter_clone.acquire() {
@@ -2426,9 +2802,7 @@ pub fn run(paths: Paths) -> Result<()> {
                             });
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(15))
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -2445,9 +2819,15 @@ pub fn run(paths: Paths) -> Result<()> {
         control.cancelled.store(true, Ordering::Relaxed);
     }
     let _ = service.persist();
-    let _ = fs::remove_file(paths.socket());
+    // Wake the blocking acceptor through a real client connection. The Unix
+    // socket file stays in place until the thread has joined and closed it.
+    #[cfg(unix)]
+    let _ = std::os::unix::net::UnixStream::connect(paths.socket());
+    #[cfg(windows)]
+    let _ = std::net::TcpStream::connect(("127.0.0.1", wake_port));
     drop(service);
     let _ = acceptor.join();
+    let _ = fs::remove_file(paths.socket());
     eprintln!("{} 后台已退出", now());
     Ok(())
 }
@@ -3802,6 +4182,185 @@ mod playback_tests {
         h.service.reattach_player(false).unwrap();
         h.pump("playing");
         assert_eq!(h.service.phase, "playing");
+    }
+
+    #[test]
+    fn light_snapshot_stays_small_and_revisions_track_heavy_sections() {
+        let mut h = Harness::new("list");
+        let first = Track {
+            id: "kuwo:101".into(),
+            title: "轻量状态".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        };
+        let second = Track {
+            id: "kuwo:102".into(),
+            title: "第二首".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        };
+        h.service
+            .dispatch(json!({"op":"queue_add","tracks":[first, second],"next":false}))
+            .unwrap();
+        let light = h.service.dispatch(json!({"op":"status_light"})).unwrap();
+        assert!(light.get("queue").is_none());
+        assert!(light.get("downloads").is_none());
+        assert!(light.get("lyrics").is_none());
+        assert_eq!(light["queue_length"], 2);
+        let session = light["session"].as_str().unwrap().to_string();
+        assert_eq!(session.len(), 32);
+        let queue_revision = light["queue_revision"].as_u64().unwrap();
+        let snapshot = h.service.dispatch(json!({"op":"queue_snapshot"})).unwrap();
+        assert_eq!(snapshot["session"], session);
+        assert_eq!(snapshot["revision"], queue_revision);
+        assert_eq!(snapshot["tracks"].as_array().unwrap().len(), 2);
+
+        let lyrics_revision = light["lyrics_revision"].as_u64().unwrap();
+        h.service.replace_lyrics("[00:01]新歌词".into());
+        let light = h.service.dispatch(json!({"op":"status_light"})).unwrap();
+        assert!(light["lyrics_revision"].as_u64().unwrap() > lyrics_revision);
+        assert!(light.get("lyrics").is_none());
+        let tray_light = h
+            .service
+            .dispatch(json!({"op":"status_light", "lyrics":true}))
+            .unwrap();
+        assert_eq!(tray_light["lyrics"], "[00:01]新歌词");
+        let lyrics = h
+            .service
+            .dispatch(json!({"op":"lyrics_snapshot_full"}))
+            .unwrap();
+        assert_eq!(lyrics["text"], "[00:01]新歌词");
+        assert_eq!(lyrics["revision"], light["lyrics_revision"]);
+
+        let downloads_revision = light["downloads_revision"].as_u64().unwrap();
+        h.service.jobs.push(Job {
+            id: "d-test".into(),
+            phase: "queued".into(),
+            ..Job::default()
+        });
+        h.service.bump_downloads();
+        let light = h.service.dispatch(json!({"op":"status_light"})).unwrap();
+        assert!(light["downloads_revision"].as_u64().unwrap() > downloads_revision);
+        assert_eq!(light["downloads_count"], 1);
+        assert_eq!(light["downloads_pending"], 1);
+        let downloads = h
+            .service
+            .dispatch(json!({"op":"downloads_snapshot"}))
+            .unwrap();
+        assert_eq!(downloads["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(downloads["revision"], light["downloads_revision"]);
+
+        let base_size = serde_json::to_vec(&light).unwrap().len();
+        h.service.queue = (0..5000)
+            .map(|i| Track {
+                id: format!("kuwo:{i}"),
+                title: format!("曲目{i}"),
+                artist: "歌手".into(),
+                ..Track::default()
+            })
+            .collect();
+        h.service.bump_queue();
+        let light = h.service.dispatch(json!({"op":"status_light"})).unwrap();
+        let full = h.service.dispatch(json!({"op":"status"})).unwrap();
+        assert_eq!(full["queue"].as_array().unwrap().len(), 5000);
+        assert!(light.get("queue").is_none());
+        let light_size = serde_json::to_vec(&light).unwrap().len();
+        let full_size = serde_json::to_vec(&full).unwrap().len();
+        assert!(
+            light_size < base_size + 128,
+            "light payload grew with queue: {base_size} -> {light_size}"
+        );
+        assert!(
+            full_size > light_size * 20,
+            "expected full status dominated by queue: {full_size} vs {light_size}"
+        );
+    }
+
+    #[test]
+    fn relative_volume_changes_accumulate_and_clamp_in_the_daemon() {
+        let mut h = Harness::new("list");
+        assert_eq!(h.service.settings.volume, 60);
+        for expected in [65, 70] {
+            let status = h
+                .service
+                .dispatch(json!({"op":"volume_delta", "delta":5}))
+                .unwrap();
+            assert_eq!(status["volume"], expected);
+            assert_eq!(h.service.settings.volume, expected);
+        }
+        let status = h
+            .service
+            .dispatch(json!({"op":"volume_delta", "delta":-100}))
+            .unwrap();
+        assert_eq!(status["volume"], 0);
+        let status = h
+            .service
+            .dispatch(json!({"op":"volume_delta", "delta":100}))
+            .unwrap();
+        assert_eq!(status["volume"], 100);
+        assert!(h
+            .service
+            .dispatch(json!({"op":"volume_delta", "delta":101}))
+            .is_err());
+        assert!(h
+            .service
+            .dispatch(json!({"op":"volume_delta", "delta":"5"}))
+            .is_err());
+        assert_eq!(h.service.settings.volume, 100);
+    }
+
+    #[test]
+    fn playing_an_existing_queue_item_checks_its_identity_without_resending_tracks() {
+        let mut h = Harness::new("list");
+        let first = h.track("queue-first", true);
+        let second = h.track("queue-second", true);
+        h.service
+            .dispatch(json!({"op":"play", "tracks":[first.clone(), second.clone()]}))
+            .unwrap();
+        h.pump("playing");
+        let error = h
+            .service
+            .dispatch(json!({"op":"play", "index":0, "track_id":second.id}))
+            .unwrap_err();
+        assert_eq!(error.code, "queue_changed");
+        assert_eq!(h.service.index, 0);
+        assert_eq!(h.service.phase, "playing");
+        h.service
+            .dispatch(json!({"op":"play", "index":1, "track_id":second.id}))
+            .unwrap();
+        h.pump("playing");
+        assert_eq!(h.service.index, 1);
+        assert_eq!(h.service.current().unwrap().id, second.id);
+    }
+
+    #[test]
+    fn failed_or_cancelled_preload_preparation_removes_the_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for cancelled in [false, true] {
+            let cache = dir.path().join(format!("preload-cache-{cancelled}.wav"));
+            fs::write(&cache, b"not decodable audio").unwrap();
+            let input = AudioInput {
+                path: cache.clone(),
+                hint: "wav".into(),
+                stream: None,
+            };
+            let result = prepare_preloaded(
+                0,
+                "320k".into(),
+                "test".into(),
+                input,
+                &Track::default(),
+                Some(cache.clone()),
+                true,
+                Arc::new(AtomicBool::new(cancelled)),
+                None,
+            );
+            assert!(result.is_err());
+            assert!(
+                !cache.exists(),
+                "preload cache leaked after failed/cancelled preparation"
+            );
+        }
     }
 
     #[test]

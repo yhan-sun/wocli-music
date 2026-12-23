@@ -73,7 +73,7 @@ impl Backend {
             .ok_or_else(|| Error::coded("daemon_stopped", "播放器后台未运行，请先播放歌曲"))
     }
     fn raw_status(&self) -> Result<Option<Value>> {
-        ipc::request(&self.paths, json!({"op":"status"}), false)
+        ipc::request(&self.paths, json!({"op":"status_light"}), false)
     }
     fn track(
         &self,
@@ -122,12 +122,31 @@ impl Backend {
             let length = value
                 .remove("queue")
                 .and_then(|q| q.as_array().map(Vec::len))
+                .or_else(|| {
+                    value
+                        .remove("queue_length")
+                        .and_then(|length| length.as_u64().map(|n| n as usize))
+                })
                 .unwrap_or_default();
             value.remove("lyrics");
             let jobs = value
                 .remove("downloads")
                 .and_then(|q| q.as_array().map(Vec::len))
+                .or_else(|| {
+                    value
+                        .remove("downloads_count")
+                        .and_then(|count| count.as_u64().map(|n| n as usize))
+                })
                 .unwrap_or_default();
+            for internal in [
+                "session",
+                "queue_revision",
+                "lyrics_revision",
+                "downloads_revision",
+                "downloads_pending",
+            ] {
+                value.remove(internal);
+            }
             let index = if length > 0 {
                 state["index"].as_u64().map(|i| i + 1)
             } else {
@@ -179,25 +198,22 @@ impl Backend {
             }
             "get_queue" => {
                 let a: Page = parse(args)?;
-                let state = self.raw_status()?;
-                let (tracks, index) = if let Some(s) = state {
-                    (
-                        s["queue"].as_array().cloned().unwrap_or_default(),
-                        s["index"].as_i64().unwrap_or(0),
-                    )
-                } else {
-                    let saved = Store::open(&self.paths)?
-                        .load::<Value>("queue")?
-                        .unwrap_or(json!({"tracks":[],"index":0}));
-                    (
-                        saved["tracks"].as_array().cloned().unwrap_or_default(),
-                        saved["index"].as_i64().unwrap_or(0),
-                    )
-                };
+                if self.raw_status()?.is_some() {
+                    return self.request(
+                        json!({"op":"queue_page","offset":a.offset,"limit":a.limit}),
+                        false,
+                        cancelled,
+                    );
+                }
+                let saved = Store::open(&self.paths)?
+                    .load::<Value>("queue")?
+                    .unwrap_or(json!({"tracks":[],"index":0}));
+                let tracks = saved["tracks"].as_array().cloned().unwrap_or_default();
                 let index = if tracks.is_empty() {
                     None
                 } else {
-                    Some((index.max(0) as usize).min(tracks.len() - 1) + 1)
+                    let index = saved["index"].as_i64().unwrap_or(0).max(0) as usize;
+                    Some(index.min(tracks.len() - 1) + 1)
                 };
                 let mut result = page(tracks, a.offset, a.limit)?;
                 result["current_index"] = json!(index);
@@ -272,17 +288,18 @@ impl Backend {
             }
             "get_downloads" => {
                 let a: Page = parse(args)?;
-                let state = self.raw_status()?;
-                let jobs = state
-                    .as_ref()
-                    .and_then(|s| s["downloads"].as_array())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .rev()
-                    .collect();
+                let running = self.raw_status()?.is_some();
+                let jobs = if running {
+                    self.request(json!({"op":"downloads_snapshot"}), false, cancelled)?["jobs"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let jobs = jobs.into_iter().rev().collect();
                 let mut value = page(jobs, a.offset, a.limit)?;
-                value["running"] = json!(state.is_some());
+                value["running"] = json!(running);
                 Ok(value)
             }
             "get_lyrics" => {

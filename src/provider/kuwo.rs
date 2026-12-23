@@ -163,6 +163,7 @@ pub fn valid_audio(head: &[u8]) -> bool {
 #[derive(Clone)]
 pub struct KuwoProvider {
     agent: ureq::Agent,
+    stream_agent: ureq::Agent,
 }
 pub type Provider = KuwoProvider;
 impl KuwoProvider {
@@ -172,10 +173,17 @@ impl KuwoProvider {
                 .timeout(Duration::from_secs(10))
                 .try_proxy_from_env(!direct)
                 .build(),
+            stream_agent: crate::stream::streaming_agent(
+                direct,
+                crate::stream::STREAM_IDLE_TIMEOUT,
+            ),
         }
     }
     pub fn agent(&self) -> &ureq::Agent {
         &self.agent
+    }
+    pub fn stream_agent(&self) -> &ureq::Agent {
+        &self.stream_agent
     }
     fn request(
         &self,

@@ -2,7 +2,7 @@ use crate::{
     ipc, lyrics,
     model::{clock, mode_label, Result, Track, MODES, QUALITIES},
     provider::Provider,
-    service::Status,
+    service::{DownloadsSnapshot, LightStatus, LyricsSnapshot, QueueSnapshot, Status},
     store::{Paths, Store},
 };
 use crossterm::event::{
@@ -159,6 +159,10 @@ enum Message {
     Transfer(u64, transfer::Update),
     DailyRefreshed(std::result::Result<(usize, Vec<String>), String>),
     State(Box<Status>),
+    Light(Box<LightStatus>),
+    QueueSnapshot(std::result::Result<QueueSnapshot, String>),
+    LyricsSnapshot(std::result::Result<LyricsSnapshot, String>),
+    DownloadsSnapshot(std::result::Result<DownloadsSnapshot, String>),
     Boss(u64, std::result::Result<Box<Status>, String>),
     Offline,
     Error(String),
@@ -176,6 +180,12 @@ struct App {
     store: Store,
     library_version: (i64, u64),
     state: Status,
+    synced_queue_revision: u64,
+    synced_lyrics_revision: u64,
+    synced_downloads_revision: u64,
+    pending_queue_revision: Option<u64>,
+    pending_lyrics_revision: Option<u64>,
+    pending_downloads_revision: Option<u64>,
     view: View,
     before_search: View,
     rows: Vec<Track>,
@@ -202,11 +212,15 @@ struct App {
     download_serial: u64,
     download_pending: bool,
     daily_pending: bool,
+    daily_view: Option<crate::recommend::Daily>,
     visualizer: bool,
+    spectrum_visible: bool,
     visual_bars: [f32; 8],
     visual_peaks: [f32; 8],
     visual_velocity: [f32; 8],
     visual_updated: Instant,
+    lyrics_source: String,
+    lyrics_parsed: Vec<crate::lyrics::Line>,
     download_error: String,
     full_lyrics: bool,
     hits: Vec<Hit>,
@@ -256,6 +270,12 @@ impl App {
                 theme: settings.theme,
                 ..Status::default()
             },
+            synced_queue_revision: 0,
+            synced_lyrics_revision: 0,
+            synced_downloads_revision: 0,
+            pending_queue_revision: None,
+            pending_lyrics_revision: None,
+            pending_downloads_revision: None,
             view: View::Likes,
             before_search: View::Likes,
             rows: vec![],
@@ -282,11 +302,15 @@ impl App {
             download_serial: 0,
             download_pending: false,
             daily_pending: false,
+            daily_view: None,
             visualizer: false,
+            spectrum_visible: false,
             visual_bars: [0.; 8],
             visual_peaks: [0.; 8],
             visual_velocity: [0.; 8],
             visual_updated: Instant::now(),
+            lyrics_source: String::new(),
+            lyrics_parsed: Vec::new(),
             download_error: String::new(),
             full_lyrics: false,
             hits: vec![],
@@ -325,8 +349,211 @@ impl App {
             self.store.db.total_changes(),
         ))
     }
+    fn sync_lyrics(&mut self) {
+        if self.lyrics_source != self.state.lyrics {
+            self.lyrics_source.clone_from(&self.state.lyrics);
+            self.lyrics_parsed = lyrics::parse(&self.lyrics_source);
+        }
+    }
+    fn spectrum_animating(&self) -> bool {
+        if !self.visualizer || !self.spectrum_visible || self.boss_mode {
+            return false;
+        }
+        let playing = self.state.phase == "playing" && !self.state.buffering;
+        playing
+            || self
+                .visual_bars
+                .iter()
+                .chain(self.visual_peaks.iter())
+                .any(|value| *value > 0.001)
+    }
+    fn status_poll_interval(&self) -> Duration {
+        if self.spectrum_animating() && self.state.phase == "playing" && !self.state.buffering {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(350)
+        }
+    }
+    fn awaiting_background_message(&self) -> bool {
+        self.searching
+            || self.daily_pending
+            || self.download_pending
+            || self.boss_pending
+            || self.pending_queue_revision.is_some()
+            || self.pending_lyrics_revision.is_some()
+            || self.pending_downloads_revision.is_some()
+            || matches!(
+                &self.popup,
+                Some(Popup::Transfer(dialog))
+                    if matches!(dialog.stage, transfer::Stage::Working(_))
+            )
+    }
+    fn sync_heavy_snapshots(&mut self) {
+        if self.synced_queue_revision != self.state.queue_revision
+            && self.pending_queue_revision != Some(self.state.queue_revision)
+        {
+            self.pending_queue_revision = Some(self.state.queue_revision);
+            self.send(json!({"op":"queue_snapshot"}));
+        }
+        if self.synced_lyrics_revision != self.state.lyrics_revision
+            && self.pending_lyrics_revision != Some(self.state.lyrics_revision)
+        {
+            self.pending_lyrics_revision = Some(self.state.lyrics_revision);
+            self.send(json!({"op":"lyrics_snapshot_full"}));
+        }
+        if self.synced_downloads_revision != self.state.downloads_revision
+            && self.pending_downloads_revision != Some(self.state.downloads_revision)
+        {
+            self.pending_downloads_revision = Some(self.state.downloads_revision);
+            self.send(json!({"op":"downloads_snapshot"}));
+        }
+    }
+    fn receive_full_state(&mut self, state: Status) -> Result<()> {
+        if !self.boss_pending {
+            self.boss_mode = state.boss;
+        }
+        if !state.theme.is_empty()
+            && state.theme != self.theme_id
+            && std::env::var("WOCLI_THEME").is_err()
+        {
+            self.theme_id = state.theme.clone();
+            self.theme = crate::theme::Theme::from_id(&self.theme_id);
+        }
+        let refresh = self.library_version != self.library_version()?
+            || (self.view == View::Queue && self.rows != state.queue);
+        self.synced_queue_revision = state.queue_revision;
+        self.synced_lyrics_revision = state.lyrics_revision;
+        self.synced_downloads_revision = state.downloads_revision;
+        self.pending_queue_revision = None;
+        self.pending_lyrics_revision = None;
+        self.pending_downloads_revision = None;
+        self.state = state;
+        if refresh {
+            self.reload()?;
+        }
+        Ok(())
+    }
+    fn receive_light_state(&mut self, light: LightStatus) -> Result<()> {
+        if !self.boss_pending {
+            self.boss_mode = light.boss;
+        }
+        if !light.theme.is_empty()
+            && light.theme != self.theme_id
+            && std::env::var("WOCLI_THEME").is_err()
+        {
+            self.theme_id = light.theme.clone();
+            self.theme = crate::theme::Theme::from_id(&self.theme_id);
+        }
+        if self.state.session != light.session {
+            self.synced_queue_revision = 0;
+            self.synced_lyrics_revision = 0;
+            self.synced_downloads_revision = 0;
+            self.pending_queue_revision = None;
+            self.pending_lyrics_revision = None;
+            self.pending_downloads_revision = None;
+        }
+        let track_changed = self.state.track.as_ref().map(|track| &track.id)
+            != light.track.as_ref().map(|track| &track.id);
+        let library_changed = self.library_version != self.library_version()?;
+        light.apply_to(&mut self.state);
+        if track_changed && self.synced_lyrics_revision != self.state.lyrics_revision {
+            // Never show the previous track's cached lyrics while the new
+            // revision is being fetched; concealment/empty states stay honest.
+            self.state.lyrics.clear();
+        }
+        if library_changed {
+            self.reload()?;
+        }
+        self.sync_heavy_snapshots();
+        Ok(())
+    }
+    fn receive_queue_snapshot(
+        &mut self,
+        result: std::result::Result<QueueSnapshot, String>,
+    ) -> Result<()> {
+        match result {
+            Ok(snapshot) if snapshot.session == self.state.session => {
+                if snapshot.revision >= self.synced_queue_revision {
+                    let changed = self.state.queue != snapshot.tracks;
+                    self.state.queue = snapshot.tracks;
+                    self.state.queue_revision = self.state.queue_revision.max(snapshot.revision);
+                    self.synced_queue_revision = snapshot.revision;
+                    if self
+                        .pending_queue_revision
+                        .is_some_and(|pending| snapshot.revision >= pending)
+                    {
+                        self.pending_queue_revision = None;
+                    }
+                    if changed && self.view == View::Queue {
+                        self.reload()?;
+                    }
+                }
+                self.sync_heavy_snapshots();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.pending_queue_revision = None;
+                self.synced_queue_revision = self.state.queue_revision;
+                self.notice(format!("同步播放队列失败：{error}"));
+            }
+        }
+        Ok(())
+    }
+    fn receive_lyrics_snapshot(&mut self, result: std::result::Result<LyricsSnapshot, String>) {
+        match result {
+            Ok(snapshot) if snapshot.session == self.state.session => {
+                if snapshot.revision >= self.synced_lyrics_revision {
+                    self.state.lyrics = snapshot.text;
+                    self.state.lyrics_revision = self.state.lyrics_revision.max(snapshot.revision);
+                    self.synced_lyrics_revision = snapshot.revision;
+                    if self
+                        .pending_lyrics_revision
+                        .is_some_and(|pending| snapshot.revision >= pending)
+                    {
+                        self.pending_lyrics_revision = None;
+                    }
+                }
+                self.sync_heavy_snapshots();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.pending_lyrics_revision = None;
+                self.synced_lyrics_revision = self.state.lyrics_revision;
+                self.notice(format!("同步歌词失败：{error}"));
+            }
+        }
+    }
+    fn receive_downloads_snapshot(
+        &mut self,
+        result: std::result::Result<DownloadsSnapshot, String>,
+    ) {
+        match result {
+            Ok(snapshot) if snapshot.session == self.state.session => {
+                if snapshot.revision >= self.synced_downloads_revision {
+                    self.state.downloads = snapshot.jobs;
+                    self.state.downloads_revision =
+                        self.state.downloads_revision.max(snapshot.revision);
+                    self.synced_downloads_revision = snapshot.revision;
+                    if self
+                        .pending_downloads_revision
+                        .is_some_and(|pending| snapshot.revision >= pending)
+                    {
+                        self.pending_downloads_revision = None;
+                    }
+                }
+                self.sync_heavy_snapshots();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.pending_downloads_revision = None;
+                self.synced_downloads_revision = self.state.downloads_revision;
+                self.notice(format!("同步下载任务失败：{error}"));
+            }
+        }
+    }
     fn reload(&mut self) -> Result<()> {
         self.library_version = self.library_version()?;
+        self.daily_view = None;
         let selected_id = self.rows.get(self.selected).map(|t| t.id.clone());
         self.pending_entries = if let View::Folder(name) = &self.view {
             self.store.db.query_row("SELECT COUNT(*) FROM playlist_imports p,json_each(p.data,'$.entries') e WHERE p.name=? AND json_extract(e.value,'$.status')!='matched' AND COALESCE(json_extract(e.value,'$.duplicate'),0)=0", [name], |r|r.get(0))?
@@ -341,11 +568,10 @@ impl App {
             View::Queue => self.state.queue.clone(),
             View::History => self.store.history()?,
             View::Daily => {
-                crate::recommend::daily(&self.store, &Provider::new(false), true, false)?
-                    .items
-                    .into_iter()
-                    .map(|item| item.track)
-                    .collect()
+                let daily =
+                    crate::recommend::daily(&self.store, &Provider::new(false), true, false)?;
+                self.daily_view = Some(daily.clone());
+                daily.items.into_iter().map(|item| item.track).collect()
             }
             View::Folder(name) => self.store.folder(name).unwrap_or_default(),
             View::Search => self.search_rows.clone(),
@@ -634,7 +860,18 @@ impl App {
             Action::Play(index) => {
                 self.editing = false;
                 if index < self.rows.len() {
-                    self.send(json!({"op":"play","tracks":self.rows,"index":index}));
+                    if self.view == View::Queue {
+                        // The daemon already owns this queue; send only the
+                        // position and an identity guard instead of rewriting
+                        // every track and the whole queue on each Enter.
+                        self.send(json!({
+                            "op":"play",
+                            "index":index,
+                            "track_id":self.rows[index].id,
+                        }));
+                    } else {
+                        self.send(json!({"op":"play","tracks":self.rows,"index":index}));
+                    }
                 }
             }
             Action::Select(index) => {
@@ -873,12 +1110,14 @@ impl App {
                     ..
                 }) = &mut self.popup
                 {
-                    *focus = field;
-                    if field == 1 {
-                        *quality = (*quality + 1) % QUALITIES.len();
-                    }
-                    if field == 2 {
-                        *lyrics = !*lyrics;
+                    if field <= 2 {
+                        *focus = field;
+                        if field == 1 {
+                            *quality = (*quality + 1) % QUALITIES.len();
+                        }
+                        if field == 2 {
+                            *lyrics = !*lyrics;
+                        }
                     }
                 }
             }
@@ -913,9 +1152,7 @@ impl App {
                     }
                 }
             }
-            Action::Volume(delta) => self.send(
-                json!({"op":"volume","value":(i16::from(self.state.volume)+delta).clamp(0,100)}),
-            ),
+            Action::Volume(delta) => self.send(json!({"op":"volume_delta","delta":delta})),
             Action::Close => self.close_transfer(),
             Action::ImportPlaylist => self.open_transfer(None),
             Action::InspectPlaylist(name) => {
@@ -1136,8 +1373,8 @@ impl App {
                     focus,
                     ..
                 } => match key.code {
-                    KeyCode::Tab | KeyCode::Down => *focus = (*focus + 1) % 4,
-                    KeyCode::BackTab | KeyCode::Up => *focus = (*focus + 3) % 4,
+                    KeyCode::Tab | KeyCode::Down => *focus = (*focus + 1) % 3,
+                    KeyCode::BackTab | KeyCode::Up => *focus = (*focus + 2) % 3,
                     KeyCode::Char(c)
                         if *focus == 0 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
                     {
@@ -1164,23 +1401,26 @@ impl App {
                     }
                     _ => {}
                 },
-                Popup::Jobs(index) => match key.code {
-                    KeyCode::Char('d') => self.act(Action::DownloadCurrent)?,
-                    KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        *index = (*index + 1).min(self.state.downloads.len().saturating_sub(1))
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => *index = 0,
-                    KeyCode::End | KeyCode::Char('G') => {
-                        *index = self.state.downloads.len().saturating_sub(1)
-                    }
-                    KeyCode::Char('r') | KeyCode::Char('c') => {
-                        if let Some(job) = self.state.downloads.get(*index) {
-                            self.send(json!({"op":if key.code==KeyCode::Char('r'){"download_retry"}else{"download_cancel"},"id":job.id}));
+                Popup::Jobs(index) => {
+                    *index = (*index).min(self.state.downloads.len().saturating_sub(1));
+                    match key.code {
+                        KeyCode::Char('d') => self.act(Action::DownloadCurrent)?,
+                        KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *index = (*index + 1).min(self.state.downloads.len().saturating_sub(1))
                         }
+                        KeyCode::Home | KeyCode::Char('g') => *index = 0,
+                        KeyCode::End | KeyCode::Char('G') => {
+                            *index = self.state.downloads.len().saturating_sub(1)
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('c') => {
+                            if let Some(job) = self.state.downloads.get(*index) {
+                                self.send(json!({"op":if key.code==KeyCode::Char('r'){"download_retry"}else{"download_cancel"},"id":job.id}));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Popup::Transfer(_) => unreachable!(),
                 Popup::Help(offset) => {
                     let visible = self.popup_area.height.saturating_sub(3).max(1) as usize;
@@ -1417,22 +1657,19 @@ impl App {
                 }
             }
             Message::State(state) => {
-                if !self.boss_pending {
-                    self.boss_mode = state.boss;
-                }
-                if !state.theme.is_empty()
-                    && state.theme != self.theme_id
-                    && std::env::var("WOCLI_THEME").is_err()
-                {
-                    self.theme_id = state.theme.clone();
-                    self.theme = crate::theme::Theme::from_id(&self.theme_id);
-                }
-                let refresh = self.library_version != self.library_version()?
-                    || (self.view == View::Queue && self.rows != state.queue);
-                self.state = *state;
-                if refresh {
-                    self.reload()?;
-                }
+                self.receive_full_state(*state)?;
+            }
+            Message::Light(light) => {
+                self.receive_light_state(*light)?;
+            }
+            Message::QueueSnapshot(result) => {
+                self.receive_queue_snapshot(result)?;
+            }
+            Message::LyricsSnapshot(result) => {
+                self.receive_lyrics_snapshot(result);
+            }
+            Message::DownloadsSnapshot(result) => {
+                self.receive_downloads_snapshot(result);
             }
             Message::Boss(serial, result) => {
                 if serial == self.boss_serial {
@@ -1440,6 +1677,12 @@ impl App {
                     match result {
                         Ok(state) => {
                             self.boss_mode = state.boss;
+                            self.synced_queue_revision = state.queue_revision;
+                            self.synced_lyrics_revision = state.lyrics_revision;
+                            self.synced_downloads_revision = state.downloads_revision;
+                            self.pending_queue_revision = None;
+                            self.pending_lyrics_revision = None;
+                            self.pending_downloads_revision = None;
                             self.state = *state;
                             self.reload()?;
                         }
@@ -1466,7 +1709,13 @@ impl App {
                             Some(Popup::Download { track, .. }) => Some(track.id.clone()),
                             _ => None,
                         };
+                        self.pending_queue_revision = None;
+                        self.pending_lyrics_revision = None;
+                        self.pending_downloads_revision = None;
                         self.state = *state;
+                        self.synced_queue_revision = self.state.queue_revision;
+                        self.synced_lyrics_revision = self.state.lyrics_revision;
+                        self.synced_downloads_revision = self.state.downloads_revision;
                         self.reload()?;
                         if active && track_id.is_some() {
                             let index = self
@@ -1612,6 +1861,7 @@ impl App {
     }
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.spectrum_visible = false;
         self.hits.clear();
         self.nav_area = Rect::default();
         self.list_area = Rect::default();
@@ -1926,7 +2176,7 @@ impl App {
                 } else if self.view == View::Daily {
                     if self.daily_pending {
                         " · 在线刷新中…".into()
-                    } else if let Ok(Some(daily)) = crate::recommend::snapshot(&self.store) {
+                    } else if let Some(daily) = &self.daily_view {
                         format!(
                             " · {}{}",
                             if daily.offline {
@@ -1952,18 +2202,18 @@ impl App {
         );
         if self.view == View::Daily {
             top += 1;
-            let reason = crate::recommend::snapshot(&self.store)
-                .ok()
-                .flatten()
+            let hint = self
+                .daily_view
+                .as_ref()
                 .and_then(|daily| {
                     let id = &self.rows.get(self.selected)?.id;
                     daily
                         .items
-                        .into_iter()
+                        .iter()
                         .find(|item| &item.track.id == id)
-                        .map(|item| item.reason)
-                });
-            let hint = reason.unwrap_or_else(|| "收藏歌曲或导入歌单后，按 r 在线刷新".into());
+                        .map(|item| item.reason.clone())
+                })
+                .unwrap_or_else(|| "收藏歌曲或导入歌单后，按 r 在线刷新".into());
             if top < area.bottom() {
                 frame.render_widget(
                     Paragraph::new(hint).style(Style::default().fg(self.theme.dim)),
@@ -1975,14 +2225,16 @@ impl App {
             top += if compact { 1 } else { 2 };
         }
         let mut x = area.x;
-        self.button(
-            frame,
-            Rect::new(x, top, 10.min(area.width), 1),
-            "▶ 播放全部",
-            Action::Play(0),
-            false,
-        );
-        x += 11;
+        if !self.rows.is_empty() {
+            self.button(
+                frame,
+                Rect::new(x, top, 10.min(area.width), 1),
+                "▶ 播放全部",
+                Action::Play(0),
+                false,
+            );
+            x += 11;
+        }
         if self.view == View::Daily && x + 8 <= area.right() {
             self.button(
                 frame,
@@ -2019,7 +2271,7 @@ impl App {
                 x += 7;
             }
         }
-        if self.view == View::Daily && x + 10 <= area.right() {
+        if self.view == View::Daily && !self.rows.is_empty() && x + 10 <= area.right() {
             self.button(
                 frame,
                 Rect::new(x, top, 10, 1),
@@ -2059,14 +2311,24 @@ impl App {
             ),
         );
         self.list_area = tablearea;
-        if self.view == View::Daily && self.rows.is_empty() {
-            let message = if self.daily_pending {
-                "正在搜索，原有推荐会保留在这里。"
-            } else {
-                "还没有推荐。先收藏喜欢的歌曲或导入歌单，再按 r 刷新。"
+        if self.rows.is_empty() {
+            let hint = match &self.view {
+                View::Daily if self.daily_pending => "正在搜索，原有推荐会保留在这里。",
+                View::Daily => "还没有推荐。先收藏喜欢的歌曲或导入歌单，再按 r 刷新。",
+                View::Likes => "按 / 搜索，按 f 标为喜欢。",
+                View::Queue => "队列为空。按 / 搜索，按 Enter 播放。",
+                View::History => "播放过的歌曲会出现在这里。按 / 搜索。",
+                View::Folder(_) => "歌单为空。按 / 搜索，按 c 收藏到歌单。",
+                View::Search if self.searching || !self.search_error.is_empty() => "",
+                View::Search
+                    if self.search_query.is_empty() || self.query.trim() != self.search_query =>
+                {
+                    "输入歌名或歌手，按 Enter 搜索。"
+                }
+                View::Search => "没找到歌曲。按 / 换个关键词。",
             };
             frame.render_widget(
-                Paragraph::new(message)
+                Paragraph::new(hint)
                     .style(Style::default().fg(self.theme.dim))
                     .wrap(Wrap { trim: true }),
                 tablearea,
@@ -2160,9 +2422,10 @@ impl App {
             .row_highlight_style(
                 Style::default()
                     .bg(self.theme.selected)
-                    .fg(self.theme.accent),
+                    .fg(self.theme.accent)
+                    .bold(),
             );
-        if !(self.view == View::Daily && self.rows.is_empty()) {
+        if !self.rows.is_empty() {
             let mut page = TableState::default();
             page.select((!self.rows.is_empty()).then_some(self.selected - offset));
             frame.render_stateful_widget(table, tablearea, &mut page);
@@ -2197,14 +2460,16 @@ impl App {
                     Paragraph::new("搜索中…").style(Style::default().fg(self.theme.dim)),
                     Rect::new(area.x, y, area.width, 1),
                 );
-            } else {
-                self.button(
-                    frame,
-                    Rect::new(area.x, y, 6, 1),
-                    "←",
-                    Action::Page(-1),
-                    false,
-                );
+            } else if self.total > 20 {
+                if self.page > 1 {
+                    self.button(
+                        frame,
+                        Rect::new(area.x, y, 6, 1),
+                        "←",
+                        Action::Page(-1),
+                        false,
+                    );
+                }
                 frame.render_widget(
                     Paragraph::new(format!(
                         "{} / {}",
@@ -2215,7 +2480,7 @@ impl App {
                     .style(Style::default().fg(self.theme.dim)),
                     Rect::new(area.x + 7, y, 12, 1),
                 );
-                if area.width >= 26 {
+                if area.width >= 26 && self.page < self.total.div_ceil(20) {
                     self.button(
                         frame,
                         Rect::new(area.x + 20, y, 6, 1),
@@ -2308,8 +2573,8 @@ impl App {
                     );
                 }
             } else {
-                let lines = lyrics::parse(&self.state.lyrics);
-                if lines.is_empty() {
+                self.sync_lyrics();
+                if self.lyrics_parsed.is_empty() {
                     let label = match self.state.lyrics_status.as_str() {
                         "loading" => "歌词加载中…",
                         "unavailable" | "error" => {
@@ -2343,33 +2608,64 @@ impl App {
                         .map(|v| v.2)
                         .unwrap_or(self.state.position)
                         + self.state.lyric_offset as f64 / 1000.;
-                    let index = lyrics::current(&lines, position, 0);
-                    let visible = (content.height as usize).div_ceil(2);
-                    let start = index.unwrap_or(0).saturating_sub(visible / 2);
-                    for (i, line) in lines.iter().enumerate().skip(start).take(visible) {
-                        frame.render_widget(
-                            Paragraph::new(line.text.clone())
-                                .alignment(Alignment::Center)
-                                .style(
-                                    Style::default()
-                                        .fg(if Some(i) == index {
-                                            self.theme.accent
-                                        } else {
-                                            self.theme.dim
-                                        })
-                                        .add_modifier(if Some(i) == index {
-                                            Modifier::BOLD
-                                        } else {
-                                            Modifier::empty()
-                                        }),
-                                ),
-                            Rect::new(
-                                content.x,
-                                content.y + ((i - start) * 2) as u16,
-                                content.width,
-                                1,
-                            ),
-                        );
+                    let lines = &self.lyrics_parsed;
+                    let index = lyrics::current(lines, position, 0);
+                    let budget = content.height as usize;
+                    if budget > 0 && !lines.is_empty() {
+                        let current = index.unwrap_or(0).min(lines.len() - 1);
+                        let current_rows = wrap_display(&lines[current].text, content.width);
+                        let current_height = current_rows.len().min(budget);
+                        let target_above = budget.saturating_sub(current_height) / 2;
+                        let mut above = 0usize;
+                        let mut start = current;
+                        while start > 0 {
+                            let rows = wrap_display(&lines[start - 1].text, content.width).len();
+                            let cost = rows + 1;
+                            if above + cost > target_above {
+                                break;
+                            }
+                            above += cost;
+                            start -= 1;
+                        }
+                        let pad = target_above
+                            .saturating_sub(above)
+                            .min(budget.saturating_sub(current_height));
+                        let mut y = content.y.saturating_add(pad as u16);
+                        let mut remaining = budget.saturating_sub(pad);
+                        for (i, line) in lines.iter().enumerate().skip(start) {
+                            if remaining == 0 {
+                                break;
+                            }
+                            let current_line = Some(i) == index;
+                            let style = Style::default()
+                                .fg(if current_line {
+                                    self.theme.accent
+                                } else {
+                                    self.theme.dim
+                                })
+                                .add_modifier(if current_line {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                });
+                            let wrapped = wrap_display(&line.text, content.width);
+                            for row in wrapped.iter().take(remaining) {
+                                frame.render_widget(
+                                    Paragraph::new(row.as_str())
+                                        .alignment(Alignment::Center)
+                                        .style(style),
+                                    Rect::new(content.x, y, content.width, 1),
+                                );
+                                y = y.saturating_add(1);
+                                remaining -= 1;
+                            }
+                            // Keep the established breathing room between
+                            // logical lyric lines, including wrapped ones.
+                            if remaining > 0 && i + 1 < lines.len() {
+                                y = y.saturating_add(1);
+                                remaining -= 1;
+                            }
+                        }
                     }
                 }
             }
@@ -2403,8 +2699,10 @@ impl App {
     }
     fn draw_spectrum(&mut self, frame: &mut Frame, area: Rect) {
         if area.height < 3 || area.width < 24 {
+            self.spectrum_visible = false;
             return;
         }
+        self.spectrum_visible = true;
         let dt = self.visual_updated.elapsed().as_secs_f32().clamp(0., 0.15);
         self.visual_updated = Instant::now();
         let active = self.state.phase == "playing" && !self.state.buffering && !self.boss_mode;
@@ -2822,6 +3120,7 @@ impl App {
             }
             Popup::Jobs(index) => {
                 let jobs = self.state.downloads.clone();
+                let index = index.min(jobs.len().saturating_sub(1));
                 if jobs.is_empty() {
                     frame.render_widget(Paragraph::new("暂无下载任务\n\n选中歌曲后，点击“新建 d”或按 d 下载。\n本地歌曲无需重复下载。").wrap(Wrap { trim: true }).style(Style::default().fg(self.theme.dim)), Rect::new(body.x, body.y, body.width, body.height.saturating_sub(4)));
                 }
@@ -2963,6 +3262,33 @@ fn progress_percent(received: u64, total: u64) -> Option<u8> {
         .checked_div(u128::from(total))
         .map(|percent| percent.min(100) as u8)
 }
+/// Wrap by terminal cell width without cutting multi-byte UTF-8 or grapheme
+/// clusters. CJK text has no spaces to wrap on, so every grapheme is a break
+/// opportunity when the next one would overflow the content width.
+fn wrap_display(value: &str, width: u16) -> Vec<String> {
+    let width = usize::from(width.max(1));
+    let span = Span::raw(value);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0usize;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        if matches!(symbol, "\n" | "\r") {
+            continue;
+        }
+        let cells = symbol.width();
+        if used > 0 && used + cells > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push_str(symbol);
+        used += cells;
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
 fn input_paragraph(value: impl Into<String>, focused: bool, width: u16) -> Paragraph<'static> {
     let mut value = value.into();
     if focused {
@@ -2998,10 +3324,26 @@ impl Drop for TerminalGuard {
     }
 }
 fn request_message(paths: &Paths, request: Request) -> Message {
+    let op = request.value["op"].as_str().unwrap_or_default().to_string();
     let message = match ipc::request(paths, request.value, request.start) {
-        Ok(Some(value)) => match serde_json::from_value(value) {
-            Ok(state) => Message::State(Box::new(state)),
-            Err(error) => Message::Error(error.to_string()),
+        Ok(Some(value)) => match op.as_str() {
+            "status_light" => serde_json::from_value::<LightStatus>(value)
+                .map(|light| Message::Light(Box::new(light)))
+                .unwrap_or_else(|error| Message::Error(error.to_string())),
+            "queue_snapshot" => Message::QueueSnapshot(
+                serde_json::from_value::<QueueSnapshot>(value).map_err(|error| error.to_string()),
+            ),
+            "lyrics_snapshot_full" => Message::LyricsSnapshot(
+                serde_json::from_value::<LyricsSnapshot>(value).map_err(|error| error.to_string()),
+            ),
+            "downloads_snapshot" => Message::DownloadsSnapshot(
+                serde_json::from_value::<DownloadsSnapshot>(value)
+                    .map_err(|error| error.to_string()),
+            ),
+            _ => match serde_json::from_value::<Status>(value) {
+                Ok(state) => Message::State(Box::new(state)),
+                Err(error) => Message::Error(error.to_string()),
+            },
         },
         Ok(None) => Message::Offline,
         Err(error) => Message::Error(error.to_string()),
@@ -3074,29 +3416,68 @@ pub fn run(paths: Paths) -> Result<()> {
     )?;
     let mut polled = Instant::now() - Duration::from_secs(1);
     let mut quit = false;
+    let mut dirty = true;
+    let mut status_inflight = false;
+    let mut last_drawn = Instant::now();
     while !quit {
-        if polled.elapsed()
-            >= Duration::from_millis(if app.visualizer && !app.boss_mode {
-                120
-            } else {
-                350
-            })
-        {
+        let interval = app.status_poll_interval();
+        if !status_inflight && polled.elapsed() >= interval {
             let _ = app.tx.send(Request {
-                value: json!({"op":"status", "visualizer": app.visualizer && !app.boss_mode}),
+                value: json!({"op":"status_light", "visualizer": app.visualizer && !app.boss_mode}),
                 start: false,
                 download_serial: None,
                 boss_serial: None,
             });
             polled = Instant::now();
+            status_inflight = true;
         }
         while let Ok(message) = receiver.try_recv() {
+            if matches!(
+                &message,
+                Message::State(_) | Message::Light(_) | Message::Offline | Message::Error(_)
+            ) {
+                status_inflight = false;
+            }
             if let Err(e) = app.message(message) {
                 app.notice(e.to_string());
             }
+            dirty = true;
         }
-        terminal.draw(|f| app.draw(f))?;
-        if event::poll(Duration::from_millis(40))? {
+        if dirty {
+            terminal.draw(|f| app.draw(f))?;
+            dirty = false;
+            last_drawn = Instant::now();
+        }
+        // Sleep until the next status poll, response wait, animation frame,
+        // boss blink or toast expiry. Input wakes crossterm immediately.
+        let now = Instant::now();
+        let mut wait = (polled + app.status_poll_interval()).saturating_duration_since(now);
+        if status_inflight {
+            wait = wait.min(Duration::from_millis(10));
+        }
+        if app.awaiting_background_message() {
+            wait = wait.min(Duration::from_millis(20));
+        }
+        if app.spectrum_animating() {
+            wait =
+                wait.min((last_drawn + Duration::from_millis(40)).saturating_duration_since(now));
+        }
+        if app.boss_mode {
+            let elapsed = app.boss_entered.elapsed().as_millis() % 1000;
+            let next_blink = if elapsed < 500 {
+                500 - elapsed
+            } else {
+                1000 - elapsed
+            };
+            wait = wait.min(Duration::from_millis(next_blink as u64));
+        }
+        if let Some((_, at)) = &app.toast {
+            let elapsed = at.elapsed();
+            if elapsed < Duration::from_secs(5) {
+                wait = wait.min(Duration::from_secs(5) - elapsed);
+            }
+        }
+        if event::poll(wait)? {
             let result = match event::read()? {
                 Event::Key(key) if key.kind != event::KeyEventKind::Release => {
                     app.key(key).map(|v| quit = v)
@@ -3131,6 +3512,11 @@ pub fn run(paths: Paths) -> Result<()> {
             if let Err(e) = result {
                 app.notice(e.to_string());
             }
+            dirty = true;
+        } else if app.boss_mode
+            || (app.spectrum_animating() && last_drawn.elapsed() >= Duration::from_millis(40))
+        {
+            dirty = true;
         }
     }
     Ok(())
@@ -3250,6 +3636,7 @@ mod screenshots {
         app.reload().unwrap();
         std::fs::create_dir_all(&output).unwrap();
         for (name, width, height, collection) in [
+            ("lyrics", 84, 26, false),
             ("library", 123, 41, false),
             ("collections", 123, 41, true),
             ("compact", 80, 26, false),
@@ -3261,6 +3648,9 @@ mod screenshots {
             ("narrow-help-end", 30, 16, false),
         ] {
             app.popup = None;
+            app.full_lyrics = name == "lyrics";
+            app.visualizer = app.full_lyrics;
+            app.state.spectrum = [0.2, 0.8, 0.3, 0.6, 0.4, 0.9, 0.5, 0.2];
             app.boss_mode = name == "boss";
             if name == "playlist-import" {
                 app.open_transfer(None);
@@ -3357,6 +3747,39 @@ mod screenshots {
 mod interaction_tests {
     use super::*;
     #[test]
+    fn empty_lists_and_search_boundaries_only_offer_available_actions() {
+        let (_root, mut app, _rx) = setup();
+        for (w, h) in [(30, 16), (110, 32)] {
+            app.navigate(View::Likes).unwrap();
+            assert!(screen(&draw_terminal(&mut app, w, h)).contains("按/搜索，按f标为喜欢"));
+            assert!(!app
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, Action::Play(_))));
+            app.act(Action::Search).unwrap();
+            for (total, page, expected) in [
+                (0, 1, vec![]),
+                (20, 1, vec![]),
+                (21, 1, vec![1]),
+                (21, 2, vec![-1]),
+            ] {
+                app.total = total;
+                app.page = page;
+                draw_terminal(&mut app, w, h);
+                assert_eq!(
+                    app.hits
+                        .iter()
+                        .filter_map(|hit| match hit.action {
+                            Action::Page(d) => Some(d),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+    #[test]
     fn long_inputs_keep_the_cursor_and_tail_visible() {
         let (_root, mut app, _rx) = setup();
         let value = format!("{}END", "中文路径".repeat(30));
@@ -3397,6 +3820,86 @@ mod interaction_tests {
             .hits
             .iter()
             .any(|hit| matches!(hit.action, Action::TransferGo)));
+    }
+
+    #[test]
+    fn compact_transfer_wraps_errors_and_cycles_only_visible_controls() {
+        let (_root, mut app, _rx) = setup();
+        app.open_transfer(None);
+        app.transfer_go().unwrap();
+        let rendered = screen(&draw_terminal(&mut app, 30, 16));
+        assert!(
+            rendered
+                .replace('│', "")
+                .contains("请选择本地歌单文件（可粘贴完整路径）"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("离线匹配"), "{rendered}");
+        for field in 0..=4 {
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| matches!(hit.action, Action::TransferField(f) if f == field)),
+                "missing visible transfer field {field}"
+            );
+        }
+        let mut import_focus = Vec::new();
+        for _ in 0..5 {
+            app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+                .unwrap();
+            if let Some(Popup::Transfer(dialog)) = &app.popup {
+                import_focus.push(dialog.focus);
+            }
+        }
+        assert_eq!(import_focus, vec![1, 2, 3, 4, 0]);
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Transfer(dialog)) if dialog.focus == 4
+        ));
+
+        app.open_transfer(Some("日常".into()));
+        if let Some(Popup::Transfer(dialog)) = &mut app.popup {
+            dialog.error = "导出路径不可写，请更换一个拥有写入权限的目录后重试".into();
+        }
+        let rendered = screen(&draw_terminal(&mut app, 30, 16));
+        assert!(
+            rendered
+                .replace('│', "")
+                .contains("导出路径不可写，请更换一个拥有写入权限的目录后重试"),
+            "{rendered}"
+        );
+        let mut export_focus = Vec::new();
+        for _ in 0..3 {
+            app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+                .unwrap();
+            if let Some(Popup::Transfer(dialog)) = &app.popup {
+                export_focus.push(dialog.focus);
+            }
+        }
+        assert_eq!(export_focus, vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn narrow_lyrics_wrap_current_line_without_losing_its_tail() {
+        let (_root, mut app, _rx) = setup();
+        app.state.track = Some(Track {
+            id: "lyrics:wrap".into(),
+            title: "窄窗歌词".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        });
+        let long = "这是一段很长的歌词不会在窄窗口里被截断而丢失尾声";
+        app.state.lyrics = format!("[00:00]很短上一句\n[00:05]{long}\n[00:10]下一句");
+        app.state.position = 6.;
+        app.state.phase = "paused".into();
+        app.full_lyrics = true;
+        let rendered = screen(&draw_terminal(&mut app, 30, 26));
+        assert!(rendered.contains(long), "{rendered}");
+        assert!(rendered.contains("下一句"), "{rendered}");
+        let wide = screen(&draw_terminal(&mut app, 80, 26));
+        assert!(wide.contains(long), "{wide}");
     }
 
     #[test]
@@ -3777,6 +4280,45 @@ mod interaction_tests {
     }
 
     #[test]
+    fn download_popup_cycles_three_visible_controls_and_clamps_stale_jobs() {
+        let (_root, mut app, rx) = setup();
+        app.popup = Some(Popup::Download {
+            track: Track::default(),
+            directory: String::new(),
+            quality: 0,
+            lyrics: true,
+            focus: 0,
+        });
+        let mut focus = Vec::new();
+        for _ in 0..4 {
+            app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+                .unwrap();
+            if let Some(Popup::Download { focus: value, .. }) = &app.popup {
+                focus.push(*value);
+            }
+        }
+        assert_eq!(focus, vec![1, 2, 0, 1]);
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(app.popup, Some(Popup::Download { focus: 0, .. })));
+        app.act(Action::DownloadField(3)).unwrap();
+        assert!(matches!(app.popup, Some(Popup::Download { focus: 0, .. })));
+
+        app.popup = Some(Popup::Jobs(99));
+        app.state.downloads = vec![crate::service::Job {
+            id: "old-job".into(),
+            phase: "cancelled".into(),
+            ..crate::service::Job::default()
+        }];
+        draw_terminal(&mut app, 30, 16);
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .unwrap();
+        let command = rx.try_recv().unwrap();
+        assert_eq!(command.value["op"], "download_cancel");
+        assert_eq!(command.value["id"], "old-job");
+    }
+
+    #[test]
     fn clicking_same_row_in_a_different_view_is_not_a_double_click() {
         let (_root, mut app, rx) = setup();
         let track = Track {
@@ -3926,6 +4468,184 @@ mod interaction_tests {
             ));
         }
     }
+    #[test]
+    fn lyrics_and_status_cadence_are_reused_until_content_or_visibility_changes() {
+        let (_root, mut app, _rx) = setup();
+        app.state.track = Some(Track {
+            id: "kuwo:7".into(),
+            title: "缓存测试".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        });
+        app.state.phase = "playing".into();
+        app.state.lyrics = "[00:01]cached line\n[00:05]second line".into();
+        app.full_lyrics = true;
+        app.visualizer = true;
+        // Before a frame confirms the spectrum is actually visible, polling
+        // stays at its normal cadence.
+        assert_eq!(app.status_poll_interval(), Duration::from_millis(350));
+        let rendered = screen(&draw_terminal(&mut app, 80, 26));
+        assert!(rendered.contains("cachedline"), "{rendered}");
+        assert_eq!(app.status_poll_interval(), Duration::from_millis(120));
+
+        // Same source text: a redraw must not replace the cached parse.
+        app.lyrics_parsed[0].text = "CACHE_SENTINEL".into();
+        let rendered = screen(&draw_terminal(&mut app, 80, 26));
+        assert!(rendered.contains("CACHE_SENTINEL"));
+        app.state.lyrics = "[00:03]fresh lyrics".into();
+        let rendered = screen(&draw_terminal(&mut app, 80, 26));
+        assert!(rendered.contains("freshlyrics"));
+        assert!(!rendered.contains("CACHE_SENTINEL"));
+
+        app.state.phase = "paused".into();
+        app.visual_bars[0] = 0.5;
+        assert!(app.spectrum_animating());
+        assert_eq!(app.status_poll_interval(), Duration::from_millis(350));
+        draw_terminal(&mut app, 26, 12);
+        assert!(!app.spectrum_animating());
+    }
+
+    #[test]
+    fn light_poll_merges_core_and_fetches_only_changed_heavy_snapshots() {
+        let (_root, mut app, rx) = setup();
+        app.view = View::Queue;
+        let first = Track {
+            id: "kuwo:1".into(),
+            title: "轻量轮询".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        };
+        let second = Track {
+            id: "kuwo:2".into(),
+            title: "第二首".into(),
+            artist: "歌手".into(),
+            ..Track::default()
+        };
+        let mut light = LightStatus {
+            session: "session-a".into(),
+            phase: "playing".into(),
+            track: Some(first.clone()),
+            volume: 42,
+            queue_revision: 4,
+            queue_length: 2,
+            lyrics_revision: 7,
+            downloads_revision: 9,
+            downloads_count: 1,
+            ..LightStatus::default()
+        };
+        app.message(Message::Light(Box::new(light.clone())))
+            .unwrap();
+        let initial: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|request| request.value["op"].clone())
+            .collect();
+        assert_eq!(
+            initial,
+            vec![
+                json!("queue_snapshot"),
+                json!("lyrics_snapshot_full"),
+                json!("downloads_snapshot")
+            ]
+        );
+        assert_eq!(app.state.phase, "playing");
+        assert_eq!(app.state.volume, 42);
+        assert_eq!(app.state.session, "session-a");
+        assert!(app.state.queue.is_empty());
+        assert_eq!(app.pending_queue_revision, Some(4));
+
+        app.message(Message::QueueSnapshot(Ok(QueueSnapshot {
+            session: "session-a".into(),
+            revision: 4,
+            tracks: vec![first.clone(), second.clone()],
+            index: 0,
+        })))
+        .unwrap();
+        app.message(Message::LyricsSnapshot(Ok(LyricsSnapshot {
+            session: "session-a".into(),
+            revision: 7,
+            text: "[00:01]同步完成".into(),
+        })))
+        .unwrap();
+        app.message(Message::DownloadsSnapshot(Ok(DownloadsSnapshot {
+            session: "session-a".into(),
+            revision: 9,
+            jobs: vec![crate::service::Job {
+                id: "d1".into(),
+                track: first,
+                phase: "done".into(),
+                ..Default::default()
+            }],
+        })))
+        .unwrap();
+        assert_eq!(app.state.queue.len(), 2);
+        assert_eq!(app.rows.len(), 2);
+        assert!(app.state.lyrics.contains("同步完成"));
+        assert_eq!(app.state.downloads.len(), 1);
+        assert_eq!(app.synced_queue_revision, 4);
+        assert_eq!(app.synced_lyrics_revision, 7);
+        assert_eq!(app.synced_downloads_revision, 9);
+        assert!(rx.try_recv().is_err());
+
+        light.volume = 51;
+        app.message(Message::Light(Box::new(light.clone())))
+            .unwrap();
+        assert_eq!(app.state.volume, 51);
+        assert!(rx.try_recv().is_err());
+
+        light.queue_revision = 5;
+        light.queue_length = 3;
+        light.lyrics_revision = 8;
+        light.downloads_revision = 9;
+        app.message(Message::Light(Box::new(light))).unwrap();
+        let refresh: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|request| request.value["op"].clone())
+            .collect();
+        assert_eq!(
+            refresh,
+            vec![json!("queue_snapshot"), json!("lyrics_snapshot_full")]
+        );
+        // A snapshot from a restarted daemon must not overwrite the current cache.
+        app.message(Message::QueueSnapshot(Ok(QueueSnapshot {
+            session: "session-old".into(),
+            revision: 99,
+            tracks: Vec::new(),
+            index: 0,
+        })))
+        .unwrap();
+        assert_eq!(app.state.queue.len(), 2);
+        assert_eq!(app.state.session, "session-a");
+    }
+
+    #[test]
+    fn repeated_volume_steps_and_queue_enter_send_small_stable_requests() {
+        let (_root, mut app, rx) = setup();
+        app.view = View::Queue;
+        app.rows = vec![
+            Track {
+                id: "kuwo:1".into(),
+                ..Track::default()
+            },
+            Track {
+                id: "kuwo:2".into(),
+                ..Track::default()
+            },
+        ];
+        app.state.queue = app.rows.clone();
+        app.state.volume = 50;
+        app.act(Action::Volume(5)).unwrap();
+        app.act(Action::Volume(5)).unwrap();
+        let first = rx.try_recv().unwrap().value;
+        let second = rx.try_recv().unwrap().value;
+        assert_eq!(first, json!({"op":"volume_delta","delta":5}));
+        assert_eq!(second, first);
+
+        app.act(Action::Play(1)).unwrap();
+        let play = rx.try_recv().unwrap().value;
+        assert_eq!(play["op"], "play");
+        assert_eq!(play["index"], 1);
+        assert_eq!(play["track_id"], "kuwo:2");
+        assert!(play.get("tracks").is_none());
+    }
+
     #[test]
     fn visualizer_toggle_uses_live_bands_and_decays_when_paused() {
         let (_root, mut app, _rx) = setup();
@@ -4456,6 +5176,54 @@ mod interaction_tests {
         assert_eq!(cmd.value["op"], "play");
     }
     #[test]
+    fn async_save_and_export_results_restore_actionable_stages() {
+        let (_root, mut app, _rx) = setup();
+        let pending = std::sync::Arc::new(crate::playlists::Playlist {
+            name: "待保存".into(),
+            ..Default::default()
+        });
+        app.popup = Some(Popup::Transfer(transfer::Dialog {
+            export: None,
+            stage: transfer::Stage::Preview(pending.clone()),
+            ..transfer::Dialog::default()
+        }));
+        let serial = app.transfer_serial;
+        app.message(Message::Transfer(
+            serial,
+            transfer::Update::Saved(Err("磁盘空间不足".into()), pending),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Transfer(dialog))
+                if dialog.error.contains("磁盘空间不足")
+                    && matches!(dialog.stage, transfer::Stage::Preview(_))
+        ));
+
+        app.open_transfer(Some("测试歌单".into()));
+        if let Some(Popup::Transfer(dialog)) = &mut app.popup {
+            dialog.stage = transfer::Stage::Working("正在导出歌单…".into());
+            dialog.path = "export.json".into();
+        }
+        let serial = app.transfer_serial;
+        // Esc cannot abandon a save/export after its write has started.
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.popup.is_some());
+        app.message(Message::Transfer(
+            serial,
+            transfer::Update::Exported(Err("目标目录不可写".into())),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Transfer(dialog))
+                if dialog.error.contains("目标目录不可写")
+                    && matches!(dialog.stage, transfer::Stage::Input)
+        ));
+    }
+
+    #[test]
     fn transfer_mouse_preview_cancel_and_commit_use_the_real_worker() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("import.csv");
@@ -4510,6 +5278,14 @@ mod interaction_tests {
             .unwrap()
             .rect;
         click(&mut app, confirm);
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Transfer(dialog)) if matches!(dialog.stage, transfer::Stage::Working(_))
+        ));
+        while app.pending_entries != 1 || app.popup.is_some() {
+            app.message(messages.recv_timeout(Duration::from_secs(5)).unwrap())
+                .unwrap();
+        }
         assert_eq!(app.pending_entries, 1);
         assert_eq!(
             crate::playlists::stored(&app.store, "导入测试")
@@ -4534,6 +5310,10 @@ mod interaction_tests {
             .unwrap()
             .rect;
         click(&mut app, export);
+        while app.popup.is_some() {
+            app.message(messages.recv_timeout(Duration::from_secs(5)).unwrap())
+                .unwrap();
+        }
         assert_eq!(
             crate::playlists::read(&exported, "artist-title").unwrap()[0]
                 .entries

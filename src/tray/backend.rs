@@ -36,7 +36,7 @@ impl Backend {
         let latest = Arc::new(Mutex::new(None));
         let output = latest.clone();
         thread::spawn(move || {
-            let mut next = json!({"op":"status"});
+            let mut next = json!({"op":"status_light", "lyrics": true});
             loop {
                 let started = Instant::now();
                 let quit = next["op"] == "shutdown";
@@ -63,7 +63,9 @@ impl Backend {
                 }
                 next = match receiver.recv_timeout(POLL_INTERVAL) {
                     Ok(command) => command,
-                    Err(mpsc::RecvTimeoutError::Timeout) => json!({"op":"status"}),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        json!({"op":"status_light", "lyrics": true})
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
             }
@@ -89,7 +91,7 @@ fn request_command(
     if matches!(op, "tray_volume" | "tray_mode" | "tray_lyrics_bar") {
         // Resolve relative menu actions in queue order against the daemon, not
         // against a UI snapshot that predates earlier clicks.
-        let state = request(json!({"op":"status"}), true)?
+        let state = request(json!({"op":"status_light"}), true)?
             .ok_or_else(|| crate::model::Error::new("后台状态不可用"))?;
         command = match op {
             "tray_volume" => {
@@ -112,7 +114,10 @@ fn request_command(
             }
         };
     }
-    let autostart = command["op"] != "status" && command["op"] != "shutdown";
+    let autostart = !matches!(
+        command["op"].as_str(),
+        Some("status" | "status_light" | "shutdown")
+    );
     request(command, autostart)
 }
 
@@ -169,7 +174,7 @@ mod tests {
         );
         assert_eq!(
             calls.recv_timeout(Duration::from_secs(2)).unwrap()["op"],
-            "status"
+            "status_light"
         );
         let failed = backend.take_update().unwrap();
         assert!(failed.quit && failed.result.is_err());
@@ -189,15 +194,15 @@ mod tests {
         let (release, waiting) = mpsc::channel::<()>();
         let backend = Backend::with_request(move |value, autostart| {
             entered.send((value.clone(), autostart)).unwrap();
-            if value["op"] == "status" {
+            if value["op"] == "status_light" {
                 waiting.recv().unwrap();
             }
             Ok(Some(value))
         });
-        assert_eq!(
-            calls.recv_timeout(Duration::from_secs(2)).unwrap().0["op"],
-            "status"
-        );
+        let (poll, autostart) = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(poll["op"], "status_light");
+        assert_eq!(poll["lyrics"], true);
+        assert!(!autostart);
         assert!(backend.take_update().is_none());
         assert!(backend.send(json!({"op":"next"})));
         assert!(backend.send(json!({"op":"shutdown"})));

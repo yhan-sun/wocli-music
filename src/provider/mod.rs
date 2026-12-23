@@ -136,6 +136,10 @@ impl Provider {
         self.kuwo.agent()
     }
 
+    pub fn stream_agent(&self) -> &ureq::Agent {
+        self.kuwo.stream_agent()
+    }
+
     pub fn search(&self, keyword: &str, page: usize, limit: usize) -> Result<(usize, Vec<Track>)> {
         self.kuwo.search(keyword, page, limit)
     }
