@@ -149,7 +149,15 @@ impl Store {
     pub fn open(paths: &Paths) -> Result<Self> {
         let db = Connection::open(paths.home.join("library.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(10))?;
+        // WAL + NORMAL is durable across process crashes and keeps the library
+        // consistent after power loss while avoiding an fsync per cursor write.
+        // The page cache and mmap let SQLite's native C core serve repeated
+        // search/status lookups without round-tripping through the OS each time.
         db.execute_batch("PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA temp_store=MEMORY;
+            PRAGMA cache_size=-16384;
+            PRAGMA mmap_size=268435456;
             CREATE TABLE IF NOT EXISTS tracks (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS favorites (id TEXT PRIMARY KEY, added REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS history (seq INTEGER PRIMARY KEY, id TEXT, played REAL);
