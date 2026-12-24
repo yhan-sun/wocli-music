@@ -428,7 +428,11 @@ impl App {
                                     "歌手 - 歌名"
                                 }
                             ),
-                            Style::default().fg(self.theme.accent),
+                            Style::default().fg(if dialog.focus == 3 {
+                                self.theme.accent
+                            } else {
+                                self.theme.dim
+                            }),
                         ));
                         lines.push(Line::styled(
                             format!(
@@ -436,7 +440,11 @@ impl App {
                                 if dialog.focus == 4 { "›" } else { " " },
                                 if dialog.offline { "开" } else { "关" }
                             ),
-                            Style::default().fg(self.theme.accent),
+                            Style::default().fg(if dialog.focus == 4 {
+                                self.theme.accent
+                            } else {
+                                self.theme.dim
+                            }),
                         ));
                         lines.push(Line::styled(
                             "Tab 切换 · Enter 继续 · Esc 取消",
@@ -488,7 +496,11 @@ impl App {
                                     "歌手 - 歌名"
                                 }
                             ),
-                            Style::default().fg(self.theme.accent),
+                            Style::default().fg(if dialog.focus == 3 {
+                                self.theme.accent
+                            } else {
+                                self.theme.dim
+                            }),
                         ));
                         if 6 < content_height {
                             self.hit(
@@ -502,7 +514,11 @@ impl App {
                                 if dialog.focus == 4 { "›" } else { " " },
                                 if dialog.offline { "开" } else { "关" }
                             ),
-                            Style::default().fg(self.theme.accent),
+                            Style::default().fg(if dialog.focus == 4 {
+                                self.theme.accent
+                            } else {
+                                self.theme.dim
+                            }),
                         ));
                         if 7 < content_height {
                             self.hit(

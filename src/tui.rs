@@ -22,7 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod transfer;
 
@@ -1629,22 +1629,36 @@ impl App {
         }
         Ok(false)
     }
-    fn navigation(&self) -> Vec<(String, View)> {
+    fn navigation_entries(&self) -> Vec<(&'static str, String, Option<usize>, View)> {
         let mut items = vec![
-            (format!("♥ 我喜欢  {}", self.liked.len()), View::Likes),
+            ("♥", "我喜欢".into(), Some(self.liked.len()), View::Likes),
             (
-                format!("≡ 播放队列  {}", self.state.queue.len()),
+                "≡",
+                "播放队列".into(),
+                Some(self.state.queue.len()),
                 View::Queue,
             ),
-            ("◷ 最近播放".into(), View::History),
-            ("✦ 每日推荐".into(), View::Daily),
+            ("◷", "最近播放".into(), None, View::History),
+            ("✦", "每日推荐".into(), None, View::Daily),
         ];
         items.extend(
             self.folders
                 .iter()
-                .map(|(n, c)| (format!("{n}  {c}"), View::Folder(n.clone()))),
+                .map(|(name, count)| ("▸", name.clone(), Some(*count), View::Folder(name.clone()))),
         );
         items
+    }
+    fn navigation(&self) -> Vec<(String, View)> {
+        self.navigation_entries()
+            .into_iter()
+            .map(|(icon, name, count, view)| {
+                let label = match count {
+                    Some(count) => format!("{icon} {name}  {count}"),
+                    None => format!("{icon} {name}"),
+                };
+                (label, view)
+            })
+            .collect()
     }
     fn message(&mut self, message: Message) -> Result<()> {
         match message {
@@ -1925,42 +1939,39 @@ impl App {
         let mut right = header.right();
         let compact = header.width < 60;
         let action_y = header.y + u16::from(compact);
-        let lyrics_label = if compact && self.full_lyrics {
-            "收起"
-        } else if self.full_lyrics {
-            " 关闭歌词 "
-        } else if compact {
-            "歌词"
+        let lyrics_label = if self.full_lyrics {
+            if compact {
+                "收起"
+            } else {
+                "关闭歌词"
+            }
         } else {
-            " 歌词 "
+            "歌词"
         };
-        for (label, action, primary) in [
-            (" ? ", Action::Help, false),
+        // Fixed hit widths keep the right-edge rhythm stable when labels toggle
+        // between states (e.g. 歌词 ↔ 关闭歌词); Paragraph centers by cell width.
+        for (label, width, action) in [
+            ("?", 3, Action::Help),
             (
-                if compact { "下载" } else { " 下载任务 " },
+                if compact { "下载" } else { "下载任务" },
+                if compact { 4 } else { 8 },
                 Action::Jobs,
-                false,
             ),
-            (lyrics_label, Action::Lyrics, false),
-            (
-                if compact { "搜索 /" } else { " 搜索 / " },
-                Action::Search,
-                false,
-            ),
+            (lyrics_label, if compact { 4 } else { 8 }, Action::Lyrics),
+            ("搜索 /", 6, Action::Search),
         ] {
-            let width = label.width() as u16;
             right = right.saturating_sub(width);
             self.button(
                 frame,
                 Rect::new(right, action_y, width, 1),
                 label,
                 action,
-                primary,
+                false,
             );
             right = right.saturating_sub(1);
         }
         if header.width >= 95 {
-            let width = 12;
+            let width = 8;
             right = right.saturating_sub(width);
             let quality = if self.state.default_quality.is_empty() {
                 "音质"
@@ -1977,25 +1988,25 @@ impl App {
             right = right.saturating_sub(1);
         }
         if header.width >= 110 {
-            right = right.saturating_sub(10);
+            right = right.saturating_sub(8);
             self.button(
                 frame,
-                Rect::new(right, header.y, 10, 1),
+                Rect::new(right, header.y, 8, 1),
                 if self.visualizer {
-                    "频谱 ✓ V"
+                    "● 频谱 V"
                 } else {
-                    "频谱 V"
+                    "○ 频谱 V"
                 },
                 Action::Visualizer,
-                self.visualizer,
+                false,
             );
             right = right.saturating_sub(1);
         }
         if header.width >= 125 {
-            right = right.saturating_sub(10);
+            right = right.saturating_sub(8);
             self.button(
                 frame,
-                Rect::new(right, header.y, 10, 1),
+                Rect::new(right, header.y, 8, 1),
                 "主题 T",
                 Action::ThemeMenu,
                 false,
@@ -2093,19 +2104,30 @@ impl App {
             area.width.saturating_sub(1),
             area.height.saturating_sub(2),
         );
-        let nav = self.navigation();
+        let nav = self.navigation_entries();
         self.nav_area = list;
+        let row_width = list.width as usize;
         let items: Vec<ListItem> = nav
             .iter()
-            .map(|(label, view)| {
-                ListItem::new(label.clone()).style(
+            .map(|(icon, label, count, view)| {
+                let active = *view == self.view;
+                let count = count.map(|n| n.to_string()).unwrap_or_default();
+                let prefix = format!("{icon} ");
+                let available = row_width
+                    .saturating_sub(prefix.width())
+                    .saturating_sub(count.width())
+                    .saturating_sub(usize::from(!count.is_empty()));
+                let name = ellipsize_display(label, available);
+                let used = prefix.width() + name.width() + count.width();
+                let gap = " ".repeat(row_width.saturating_sub(used));
+                ListItem::new(format!("{prefix}{name}{gap}{count}")).style(
                     Style::default()
-                        .fg(if *view == self.view {
+                        .fg(if active {
                             self.theme.accent
                         } else {
                             self.theme.dim
                         })
-                        .bg(if *view == self.view {
+                        .bg(if active {
                             self.theme.selected
                         } else {
                             self.theme.bg
@@ -2115,7 +2137,7 @@ impl App {
             .collect();
         let mut state = self.nav.clone();
         if !self.nav_focus {
-            state.select(nav.iter().position(|(_, view)| *view == self.view));
+            state.select(nav.iter().position(|(_, _, _, view)| *view == self.view));
         }
         frame.render_stateful_widget(
             List::new(items).highlight_style(
@@ -2132,7 +2154,7 @@ impl App {
         );
         let offset = state.offset();
         self.nav = state;
-        for (i, (_, view)) in nav
+        for (i, (_, _, _, view)) in nav
             .iter()
             .enumerate()
             .skip(offset)
@@ -2377,10 +2399,10 @@ impl App {
                     Some(t.id.as_str()) == current
                 };
                 let marker = if playing {
-                    "▶".into()
+                    format!("{:>3}", "▶")
                 } else {
                     format!(
-                        "{}",
+                        "{:>3}",
                         i + 1
                             + (if self.view == View::Search {
                                 (self.page - 1) * 20
@@ -2396,7 +2418,7 @@ impl App {
                         if self.liked.contains(&t.id) {
                             "♥ "
                         } else {
-                            ""
+                            "  "
                         },
                         t.title
                     ),
@@ -2799,7 +2821,8 @@ impl App {
             _ => ("未播放", self.theme.dim),
         };
         let status_width = (status.width() as u16 + 2).min(area.width.saturating_sub(12));
-        let title_width = area.width.saturating_sub(status_width + 1);
+        // Leave a clear breathing gutter before the right-aligned status.
+        let title_width = area.width.saturating_sub(status_width + 3);
         let title_rect = Rect::new(area.x, area.y, title_width, 1);
         let title_line = if let Some(track) = &self.state.track {
             Line::from(vec![
@@ -2851,7 +2874,7 @@ impl App {
                     _ => "播放",
                 })
                 .into(),
-                7,
+                6,
                 Action::Toggle,
                 true,
             ),
@@ -2876,14 +2899,14 @@ impl App {
         }
         // Secondary controls sit right-aligned on wide terminals, leaving
         // breathing room around the playback pill.
-        let cluster = 14 + 1 + 12;
-        let mut secondary_x = if area.width >= 60 {
+        let cluster = 14 + 1 + 11;
+        let mut secondary_x = if area.width >= 56 {
             area.right().saturating_sub(cluster)
         } else {
             x
         };
         let mode = format!("{} ▾", mode_label(&self.state.mode));
-        if secondary_x + 14 <= area.right() && (area.width < 60 || secondary_x >= x) {
+        if secondary_x + 14 <= area.right() && (area.width < 56 || secondary_x >= x) {
             self.button(
                 frame,
                 Rect::new(secondary_x, y, 14, 1),
@@ -2895,7 +2918,7 @@ impl App {
         }
         // Keep the volume controls together: partial groups look broken and
         // can leave a visible minus button without the matching plus button.
-        if secondary_x + 12 <= area.right() && (area.width < 60 || secondary_x >= x) {
+        if secondary_x + 11 <= area.right() && (area.width < 56 || secondary_x >= x) {
             self.button(
                 frame,
                 Rect::new(secondary_x, y, 3, 1),
@@ -2911,7 +2934,7 @@ impl App {
             );
             self.button(
                 frame,
-                Rect::new(secondary_x + 9, y, 3, 1),
+                Rect::new(secondary_x + 8, y, 3, 1),
                 "+",
                 Action::Volume(5),
                 false,
@@ -3385,6 +3408,31 @@ fn input_paragraph(value: impl Into<String>, focused: bool, width: u16) -> Parag
             .collect();
     }
     Paragraph::new(value)
+}
+/// Truncate by terminal cell width rather than character count so CJK and
+/// emoji labels never push right-aligned metadata outside its column.
+fn ellipsize_display(value: &str, width: usize) -> String {
+    if value.width() <= width {
+        return value.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".into();
+    }
+    let mut output = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let cells = ch.width().unwrap_or(0);
+        if used + cells + 1 > width {
+            break;
+        }
+        output.push(ch);
+        used += cells;
+    }
+    output.push('…');
+    output
 }
 struct TerminalGuard;
 impl Drop for TerminalGuard {
@@ -5026,6 +5074,135 @@ mod interaction_tests {
             .flat_map(|c| c.symbol().chars())
             .filter(|c| !c.is_whitespace())
             .collect()
+    }
+    #[test]
+    fn display_width_truncation_and_sidebar_counts_stay_aligned() {
+        assert_eq!(ellipsize_display("夜航", 4), "夜航");
+        assert_eq!(ellipsize_display("夜航测试", 5), "夜航…");
+        assert_eq!(ellipsize_display("东京之夜", 6), "东京…");
+        assert_eq!(ellipsize_display("Night Drive", 8), "Night D…");
+        assert_eq!(ellipsize_display("夜航", 1), "…");
+        assert_eq!(ellipsize_display("夜航", 0), "");
+        for sample in ["夜航", "东京之夜", "A Quiet Place", "Sunday Morning"] {
+            for width in 1..12 {
+                assert!(ellipsize_display(sample, width).width() <= width);
+            }
+        }
+
+        let (_root, mut app, _rx) = setup();
+        let track = Track {
+            id: "align:1".into(),
+            title: "夜航".into(),
+            artist: "回声计划".into(),
+            duration: 254.,
+            ..Track::default()
+        };
+        app.store.favorite(&track).unwrap();
+        app.store.collect("很长很长的歌单名称", &track).unwrap();
+        app.reload().unwrap();
+        let terminal = draw_terminal(&mut app, 123, 41);
+        let entries = app.navigation_entries();
+        assert!(entries.len() >= 5);
+        let row_width = 18usize;
+        for (index, (_, _, count, _)) in entries.iter().enumerate() {
+            let Some(count) = count else {
+                continue;
+            };
+            let y = 5 + index as u16;
+            let row: String = (0..row_width)
+                .map(|x| {
+                    terminal
+                        .backend()
+                        .buffer()
+                        .cell((2 + x as u16, y))
+                        .unwrap()
+                        .symbol()
+                })
+                .collect();
+            let trimmed = row.trim_end();
+            assert!(trimmed.ends_with(&count.to_string()), "{row:?}");
+            // Wide glyphs occupy a trailing placeholder cell in TestBackend;
+            // inspect the actual rightmost non-blank cell for alignment.
+            let last = (0..row_width)
+                .rev()
+                .find(|x| {
+                    !terminal
+                        .backend()
+                        .buffer()
+                        .cell((2 + *x as u16, y))
+                        .unwrap()
+                        .symbol()
+                        .trim()
+                        .is_empty()
+                })
+                .unwrap();
+            assert_eq!(last, row_width - 1, "count must touch right edge: {row:?}");
+        }
+        let long = terminal
+            .backend()
+            .buffer()
+            .cell((2, 9))
+            .unwrap()
+            .symbol()
+            .to_string();
+        assert_eq!(long, "▸");
+        let row: String = (0..row_width)
+            .map(|x| {
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((2 + x as u16, 9))
+                    .unwrap()
+                    .symbol()
+            })
+            .collect();
+        assert!(row.contains('…') && row.ends_with('1'), "{row:?}");
+    }
+    #[test]
+    fn header_actions_and_transport_clusters_keep_stable_edges() {
+        let (_root, mut app, _rx) = setup();
+        app.state.track = Some(Track {
+            id: "align:2".into(),
+            title: "夜航".into(),
+            artist: "回声计划".into(),
+            duration: 254.,
+            ..Track::default()
+        });
+        app.state.phase = "playing".into();
+        let terminal = draw_terminal(&mut app, 120, 32);
+        let header_positions = |hits: &[Hit]| -> Vec<(u16, u16)> {
+            let mut rows: Vec<_> = hits
+                .iter()
+                .filter(|hit| hit.rect.y < 3)
+                .map(|hit| (hit.rect.x, hit.rect.width))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let normal = header_positions(&app.hits);
+        // Wide terminals also show quality and visualizer toggles.
+        assert_eq!(normal.len(), 6);
+        let mode = app
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::Mode))
+            .unwrap();
+        let plus = app
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::Volume(5)))
+            .unwrap();
+        assert_eq!((mode.rect.x, mode.rect.right()), (92, 106));
+        assert_eq!(plus.rect.right(), 118);
+        assert!(app.hits.iter().all(|hit| {
+            hit.rect.is_empty()
+                || !matches!(hit.action, Action::Volume(_))
+                || hit.rect.right() <= 118
+        }));
+        drop(terminal);
+        app.full_lyrics = true;
+        let _ = draw_terminal(&mut app, 120, 32);
+        assert_eq!(normal, header_positions(&app.hits));
     }
     #[test]
     fn download_buttons_submit_once_show_errors_and_open_the_acknowledged_job() {
