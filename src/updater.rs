@@ -20,6 +20,27 @@ use std::{
 const REPO: &str = "yhan-sun/wocli-music";
 const DISTRIBUTION: &str = "https://wocli.yhan.fun";
 
+struct UpdateSources {
+    latest_url: String,
+    download_base: String,
+    fallback: Option<(String, String)>,
+}
+
+fn update_sources(value: Option<&str>) -> Result<UpdateSources> {
+    let (latest_url, download_base) = distribution(value)?;
+    let direct = value.is_some_and(|base| base.trim_end_matches('/') == "github");
+    Ok(UpdateSources {
+        latest_url,
+        download_base,
+        fallback: (!direct).then(|| {
+            (
+                format!("https://api.github.com/repos/{REPO}/releases/latest"),
+                format!("https://github.com/{REPO}"),
+            )
+        }),
+    })
+}
+
 fn distribution(value: Option<&str>) -> Result<(String, String)> {
     let base = value.unwrap_or(DISTRIBUTION).trim_end_matches('/');
     if base == "github" {
@@ -111,6 +132,29 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+fn fetch_release(agent: &ureq::Agent, sources: &UpdateSources) -> Result<(Release, String)> {
+    let load = |latest_url: &str| -> Result<Release> {
+        let metadata = read_limited(response(agent, latest_url)?.into_reader(), 2 * 1024 * 1024)?;
+        let release: Release = serde_json::from_slice(&metadata)?;
+        release.version()?;
+        Ok(release)
+    };
+    match load(&sources.latest_url) {
+        Ok(release) => Ok((release, sources.download_base.clone())),
+        Err(primary) => {
+            let Some((fallback_url, fallback_base)) = &sources.fallback else {
+                return Err(primary);
+            };
+            match load(fallback_url) {
+                Ok(release) => Ok((release, fallback_base.clone())),
+                Err(fallback) => Err(Error::coded(
+                    "network",
+                    format!("更新请求失败: {primary}; GitHub 回退失败: {fallback}"),
+                )),
+            }
+        }
+    }
+}
 fn download(agent: &ureq::Agent, url: &str, path: &Path) -> Result<String> {
     let mut reader = response(agent, url)?.into_reader();
     let mut file = File::create(path)?;
@@ -131,6 +175,47 @@ fn download(agent: &ureq::Agent, url: &str, path: &Path) -> Result<String> {
     }
     file.sync_all()?;
     Ok(format!("{:x}", sha.finalize()))
+}
+fn download_from_sources(
+    agent: &ureq::Agent,
+    primary: &str,
+    fallback: Option<&str>,
+    path: &Path,
+) -> Result<String> {
+    match download(agent, primary, path) {
+        Ok(hash) => Ok(hash),
+        Err(primary_error) => {
+            let Some(fallback) = fallback else {
+                return Err(primary_error);
+            };
+            let _ = fs::remove_file(path);
+            download(agent, fallback, path).map_err(|fallback_error| {
+                Error::coded(
+                    "network",
+                    format!("更新包下载失败: {primary_error}; GitHub 回退失败: {fallback_error}"),
+                )
+            })
+        }
+    }
+}
+fn fetch_sums(agent: &ureq::Agent, primary: &str, fallback: Option<&str>) -> Result<Vec<u8>> {
+    let load = |url: &str| -> Result<Vec<u8>> {
+        read_limited(response(agent, url)?.into_reader(), 128 * 1024)
+    };
+    match load(primary) {
+        Ok(sums) => Ok(sums),
+        Err(primary_error) => {
+            let Some(fallback) = fallback else {
+                return Err(primary_error);
+            };
+            load(fallback).map_err(|fallback_error| {
+                Error::coded(
+                    "network",
+                    format!("校验文件下载失败: {primary_error}; GitHub 回退失败: {fallback_error}"),
+                )
+            })
+        }
+    }
 }
 fn checksum(sums: &str, name: &str) -> Result<String> {
     let mut found = None;
@@ -321,13 +406,8 @@ pub fn run(paths: &Paths, check: bool, force: bool, direct: bool) -> Result<Upda
         .timeout(Duration::from_secs(120))
         .user_agent(concat!("wocli-updater/", env!("CARGO_PKG_VERSION")))
         .build();
-    let (latest_url, download_base) =
-        distribution(std::env::var("WOCLI_DOWNLOAD_BASE").ok().as_deref())?;
-    let metadata = read_limited(
-        response(&agent, &latest_url)?.into_reader(),
-        2 * 1024 * 1024,
-    )?;
-    let release: Release = serde_json::from_slice(&metadata)?;
+    let sources = update_sources(std::env::var("WOCLI_DOWNLOAD_BASE").ok().as_deref())?;
+    let (release, download_base) = fetch_release(&agent, &sources)?;
     let latest = release.version()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let executable = std::env::current_exe()?.canonicalize()?;
@@ -350,6 +430,25 @@ pub fn run(paths: &Paths, check: bool, force: bool, direct: bool) -> Result<Upda
     let name = format!("{root}.{}", if zip { "zip" } else { "tar.gz" });
     let archive_url = release.asset(&download_base, &name)?;
     let sums_url = release.asset(&download_base, "SHA256SUMS")?;
+    let fallback_urls = sources
+        .fallback
+        .as_ref()
+        .map(|(_, base)| -> Result<(String, String)> {
+            Ok((
+                release.asset(base, "SHA256SUMS")?,
+                release.asset(base, &name)?,
+            ))
+        })
+        .transpose()?;
+    // If metadata came from GitHub's direct fallback, both asset URLs already
+    // point there and there is no second mirror to try.
+    let (fallback_sums, fallback_archive) = if download_base == sources.download_base {
+        fallback_urls
+            .map(|(sums, archive)| (Some(sums), Some(archive)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
     if check {
         report.status = "available".into();
         return Ok(report);
@@ -369,11 +468,24 @@ pub fn run(paths: &Paths, check: bool, force: bool, direct: bool) -> Result<Upda
     let stage = tempfile::Builder::new()
         .prefix(".wocli-update-")
         .tempdir_in(parent)?;
-    let sums = read_limited(response(&agent, &sums_url)?.into_reader(), 128 * 1024)?;
+    let sums = fetch_sums(&agent, &sums_url, fallback_sums.as_deref())?;
     let expected = checksum(&String::from_utf8_lossy(&sums), &name)?;
     let archive = stage.path().join(&name);
-    if download(&agent, &archive_url, &archive)? != expected {
-        return Err(Error::new("SHA256 校验失败，未替换当前程序"));
+    let mut actual =
+        download_from_sources(&agent, &archive_url, fallback_archive.as_deref(), &archive)?;
+    if actual != expected {
+        if let Some(fallback) = fallback_archive.as_deref() {
+            let _ = fs::remove_file(&archive);
+            actual = download(&agent, fallback, &archive).map_err(|error| {
+                Error::coded(
+                    "network",
+                    format!("更新包校验不一致，GitHub 回退下载失败: {error}"),
+                )
+            })?;
+        }
+        if actual != expected {
+            return Err(Error::new("SHA256 校验失败，未替换当前程序"));
+        }
     }
     let bundle = unpack(&archive, stage.path(), &root, zip)?;
     let candidate = bundle.join(if zip { "wocli.exe" } else { "wocli" });
@@ -486,6 +598,84 @@ mod tests {
         ] {
             assert!(distribution(Some(invalid)).is_err());
         }
+        let mirror = update_sources(None).unwrap();
+        assert!(mirror.fallback.is_some());
+        assert!(mirror
+            .fallback
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("api.github.com"));
+        let direct = update_sources(Some("github")).unwrap();
+        assert!(direct.fallback.is_none());
+        let custom = update_sources(Some("https://mirror.example/dist")).unwrap();
+        assert!(custom.fallback.is_some());
+    }
+    #[test]
+    fn gateway_502_falls_back_metadata_and_assets_to_github_together() {
+        use std::{net::TcpListener, thread};
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .timeout(Duration::from_secs(2))
+            .build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let release = r#"{"tag_name":"v0.9.9","draft":false,"prerelease":false,"assets":[{"name":"SHA256SUMS"},{"name":"wocli.zip"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            release.len(),
+            release
+        );
+        let server = thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ok.as_str(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let sources = UpdateSources {
+            latest_url: format!("{url}/mirror/latest"),
+            download_base: "https://mirror.example".into(),
+            fallback: Some((format!("{url}/github/latest"), format!("{url}/github"))),
+        };
+        let (release, base) = fetch_release(&agent, &sources).unwrap();
+        assert_eq!(release.tag_name, "v0.9.9");
+        assert_eq!(base, format!("{url}/github"));
+        assert_eq!(
+            release.asset(&base, "wocli.zip").unwrap(),
+            format!("{url}/github/releases/download/v0.9.9/wocli.zip")
+        );
+        server.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbinary",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let hash = download_from_sources(
+            &agent,
+            &format!("{url}/mirror/archive"),
+            Some(&format!("{url}/github/archive")),
+            &archive,
+        )
+        .unwrap();
+        assert_eq!(hash, format!("{:x}", Sha256::digest(b"binary")));
+        assert_eq!(fs::read(&archive).unwrap(), b"binary");
+        server.join().unwrap();
     }
     #[test]
     fn failure_restores_library_and_a_moved_executable() {

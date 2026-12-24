@@ -4,9 +4,20 @@ const PLATFORMS = ['windows-x86_64', 'macos-arm64', 'macos-x86_64', 'linux-x86_6
 const VERSION = 'v[0-9]+\\.[0-9]+\\.[0-9]+';
 const ASSET = new RegExp(`^/releases/download/(${VERSION})/(SHA256SUMS|wocli-music-([0-9]+\\.[0-9]+\\.[0-9]+)-(windows-x86_64|macos-arm64|macos-x86_64|linux-x86_64)(-sources)?\\.(zip|tar\\.gz))$`);
 const ORIGINS = new Set(['github.com', 'api.github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+// Versioned internal keys let a deployment replace an older cached response
+// without waiting for its previous edge TTL.
+const LATEST_FRESH = 'https://wocli.yhan.fun/api/releases/latest?cache=v3';
+// Internal cache key only. The public route remains exactly /api/releases/latest.
+const LATEST_STALE = 'https://wocli.yhan.fun/__cache/latest-stale-v3';
 
 function reply(body, status = 200, type = 'text/plain; charset=utf-8', ttl = 0) {
   return new Response(body, {status, headers: {'Content-Type': type, 'Cache-Control': ttl ? `public, max-age=${ttl}` : 'no-store', 'X-Content-Type-Options': 'nosniff'}});
+}
+function uncacheable(response, extra = {}) {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'no-store');
+  for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+  return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
 }
 
 function home() {
@@ -56,32 +67,88 @@ async function cached(path, ctx, origin, ttl, transform) {
   return result;
 }
 
+function latestReply(tag, assets, publishedAt) {
+  return reply(JSON.stringify({
+    tag_name: tag, draft: false, prerelease: false,
+    ...(publishedAt ? {published_at: publishedAt} : {}),
+    html_url: 'https://wocli.yhan.fun/', assets,
+  }, null, 2), 200, 'application/json; charset=utf-8', 600);
+}
+
+async function latestFromRedirect() {
+  // github.com/releases/latest is not subject to the public API's shared
+  // 60-requests/hour IP quota. CI guarantees these nine asset names.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 150));
+    try {
+      const redirect = await fetch(`https://github.com/${REPO}/releases/latest`, {
+        redirect: 'manual', headers: {'User-Agent': 'wocli-distribution'}, signal: AbortSignal.timeout(15000),
+      });
+      const location = redirect.headers.get('location');
+      await redirect.body?.cancel();
+      if (![301,302,303,307,308].includes(redirect.status) || !location) continue;
+      const target = new URL(location, `https://github.com/${REPO}/releases/latest`);
+      const tag = target.pathname.split('/').pop();
+      if (target.origin !== 'https://github.com' || target.pathname !== `/${REPO}/releases/tag/${tag}` || !new RegExp(`^${VERSION}$`).test(tag)) continue;
+      const names = ['SHA256SUMS', ...PLATFORMS.flatMap(platform => ['', '-sources'].map(suffix => `wocli-music-${tag.slice(1)}-${platform}${suffix}.${platform.startsWith('windows') ? 'zip' : 'tar.gz'}`))];
+      return latestReply(tag, names.map(name => ({name, browser_download_url: `https://wocli.yhan.fun/releases/download/${tag}/${name}`})));
+    } catch { /* retry another independent upstream connection */ }
+  }
+  return null;
+}
+
+async function latestFromApi() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 150));
+    try {
+      const source = await upstream(new URL(`https://api.github.com/repos/${REPO}/releases/latest`));
+      if (!source.ok) { await source.body?.cancel(); continue; }
+      const data = await source.json();
+      if (!new RegExp(`^${VERSION}$`).test(data.tag_name) || data.draft || data.prerelease || !Array.isArray(data.assets)) continue;
+      const assets = data.assets.filter(a => ASSET.test(`/releases/download/${data.tag_name}/${a.name}`)).map(a => ({name: a.name, size: a.size, browser_download_url: `https://wocli.yhan.fun/releases/download/${data.tag_name}/${a.name}`}));
+      return latestReply(data.tag_name, assets, data.published_at);
+    } catch { /* fall through to the other upstream */ }
+  }
+  return null;
+}
+
 async function latest(ctx) {
-  let result;
-  try { result = await cached('/api/releases/latest', ctx, `https://api.github.com/repos/${REPO}/releases/latest`, 600, async source => {
-    const data = await source.json();
-    if (!new RegExp(`^${VERSION}$`).test(data.tag_name) || data.draft || data.prerelease || !Array.isArray(data.assets)) throw new Error('Invalid stable release');
-    const assets = data.assets.filter(a => ASSET.test(`/releases/download/${data.tag_name}/${a.name}`)).map(a => ({name: a.name, size: a.size, browser_download_url: `https://wocli.yhan.fun/releases/download/${data.tag_name}/${a.name}`}));
-    return reply(JSON.stringify({tag_name: data.tag_name, draft: false, prerelease: false, published_at: data.published_at, html_url: 'https://wocli.yhan.fun/', assets}, null, 2), 200, 'application/json; charset=utf-8', 600);
-  });
-  } catch { result = reply('Release API unavailable\n', 502); }
-  if (result.ok || result.status === 404) return result;
-  // Public GitHub API limits are shared by many edge users. The stable-release
-  // redirect is independent of that API quota; all nine names are guaranteed by CI.
-  const redirect = await fetch(`https://github.com/${REPO}/releases/latest`, {
-    redirect: 'manual', headers: {'User-Agent': 'wocli-distribution'}, signal: AbortSignal.timeout(30000),
-  });
-  const location = redirect.headers.get('location');
-  await redirect.body?.cancel();
-  if (![301,302,303,307,308].includes(redirect.status) || !location) return result;
-  const target = new URL(location, `https://github.com/${REPO}/releases/latest`);
-  const tag = target.pathname.split('/').pop();
-  if (target.origin !== 'https://github.com' || target.pathname !== `/${REPO}/releases/tag/${tag}` || !new RegExp(`^${VERSION}$`).test(tag)) return result;
-  const names = ['SHA256SUMS', ...PLATFORMS.flatMap(platform => ['', '-sources'].map(suffix => `wocli-music-${tag.slice(1)}-${platform}${suffix}.${platform.startsWith('windows') ? 'zip' : 'tar.gz'}`))];
-  const fallback = reply(JSON.stringify({tag_name:tag, draft:false, prerelease:false, html_url:'https://wocli.yhan.fun/', assets:names.map(name => ({name, browser_download_url:`https://wocli.yhan.fun/releases/download/${tag}/${name}`}))}, null, 2), 200, 'application/json; charset=utf-8', 600);
   const cache = globalThis.caches?.default;
-  if (cache) ctx.waitUntil(cache.put(new Request('https://wocli.yhan.fun/api/releases/latest'), fallback.clone()).catch(() => {}));
-  return fallback;
+  const freshKey = new Request(LATEST_FRESH);
+  const hit = await cache?.match(freshKey);
+  if (hit) {
+    // Cloudflare's custom-domain Browser Cache TTL can extend a cached JSON
+    // response to four hours. Keep the Worker cache authoritative and tell
+    // downstream caches not to retain a separate copy.
+    return uncacheable(hit);
+  }
+  let result = await latestFromRedirect();
+  if (!result) result = await latestFromApi();
+  if (!result) {
+    // Keep a 24-hour last-known-good copy behind the 10-minute fresh entry.
+    // A transient GitHub outage therefore never turns a previously verified
+    // stable release into a 502 for updaters and installers.
+    const stale = await cache?.match(new Request(LATEST_STALE));
+    if (stale) {
+      return uncacheable(stale, {'X-Wocli-Cache': 'stale'});
+    }
+    result = reply('Release API unavailable\n', 502);
+    result.headers.set('X-Wocli-Upstream', 'unavailable');
+    return result;
+  }
+  if (cache) {
+    const freshForCache = result.clone();
+    const staleForCache = result.clone();
+    staleForCache.headers.set('Cache-Control', 'public, max-age=86400');
+    ctx.waitUntil((async () => {
+      await cache.put(freshKey, freshForCache);
+      await cache.put(new Request(LATEST_STALE), staleForCache);
+    })().catch(() => {}));
+  }
+  // The 600-second lifetime belongs to the Worker's internal cache only.
+  // Preventing a second CDN cache layer preserves the documented update SLA.
+  result.headers.set('Cache-Control', 'no-store');
+  return result;
 }
 
 export default {

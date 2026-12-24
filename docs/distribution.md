@@ -4,6 +4,8 @@
 
 用户访问 Cloudflare，Worker 在服务端读取固定的 `yhan-sun/wocli-music` GitHub Release，跟随安装包的签名下载跳转并直接返回文件。用户无需连接 GitHub。新版 Release 发布后最多约 10 分钟更新版本信息；安装包和源码包缓存 24 小时。发布时不要覆盖已有版本文件，修复应使用新版本号。
 
+版本元数据优先读取不占 GitHub API 配额的 `releases/latest` 稳定版重定向，失败时重试并回退 GitHub API。Worker 内部缓存 10 分钟，同时保留 24 小时最后可用版本，GitHub 临时不可用时继续返回已验证的稳定版本而不是 502；对外响应使用 `no-store`，避免自定义域默认 TTL 再叠加一层长时间缓存。更新器在镜像元数据、校验文件或安装包请求失败（含 5xx/断流/校验不一致）时会自动回退到同版本的 GitHub 直连地址，新客户端无需手动切换环境变量。
+
 ## 用户入口
 
 ```powershell
