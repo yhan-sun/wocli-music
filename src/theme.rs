@@ -9,6 +9,7 @@ pub struct Theme {
     pub panel: Color,
     pub selected: Color,
     pub bad: Color,
+    pub border: Color,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -21,15 +22,16 @@ pub struct ThemeDefinition {
 pub const THEMES: &[ThemeDefinition] = &[
     ThemeDefinition {
         id: "default",
-        name: "默认墨绿 (Emerald)",
+        name: "默认 · 墨黑暖金 (Obsidian)",
         theme: Theme {
-            bg: Color::Rgb(17, 25, 20),
-            fg: Color::Rgb(218, 226, 209),
-            dim: Color::Rgb(135, 156, 128),
-            accent: Color::Rgb(192, 218, 153),
-            panel: Color::Rgb(26, 39, 29),
-            selected: Color::Rgb(48, 68, 43),
-            bad: Color::Rgb(225, 161, 135),
+            bg: Color::Rgb(12, 13, 16),
+            fg: Color::Rgb(238, 235, 228),
+            dim: Color::Rgb(138, 140, 148),
+            accent: Color::Rgb(245, 184, 96),
+            panel: Color::Rgb(22, 24, 29),
+            selected: Color::Rgb(39, 34, 28),
+            bad: Color::Rgb(238, 119, 108),
+            border: Color::Rgb(53, 55, 64),
         },
     },
     ThemeDefinition {
@@ -43,6 +45,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Reset,
             selected: Color::Indexed(237),
             bad: Color::LightRed,
+            border: Color::DarkGray,
         },
     },
     ThemeDefinition {
@@ -56,6 +59,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Rgb(24, 24, 37),
             selected: Color::Rgb(69, 71, 90),
             bad: Color::Rgb(243, 139, 168),
+            border: Color::Rgb(69, 71, 90),
         },
     },
     ThemeDefinition {
@@ -69,6 +73,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Rgb(22, 22, 30),
             selected: Color::Rgb(41, 46, 66),
             bad: Color::Rgb(247, 118, 142),
+            border: Color::Rgb(51, 59, 92),
         },
     },
     ThemeDefinition {
@@ -82,6 +87,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Rgb(59, 66, 82),
             selected: Color::Rgb(67, 76, 94),
             bad: Color::Rgb(191, 97, 106),
+            border: Color::Rgb(76, 86, 106),
         },
     },
     ThemeDefinition {
@@ -95,6 +101,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Rgb(50, 48, 47),
             selected: Color::Rgb(80, 73, 69),
             bad: Color::Rgb(251, 73, 52),
+            border: Color::Rgb(80, 73, 69),
         },
     },
     ThemeDefinition {
@@ -108,6 +115,7 @@ pub const THEMES: &[ThemeDefinition] = &[
             panel: Color::Rgb(33, 34, 44),
             selected: Color::Rgb(68, 71, 90),
             bad: Color::Rgb(255, 85, 85),
+            border: Color::Rgb(68, 71, 90),
         },
     },
 ];

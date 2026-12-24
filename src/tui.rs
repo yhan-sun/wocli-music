@@ -11,8 +11,8 @@ use crossterm::event::{
 use ratatui::{
     prelude::*,
     widgets::{
-        Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-        Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table,
+        TableState, Wrap,
     },
 };
 use serde_json::{json, Value};
@@ -1781,20 +1781,20 @@ impl App {
         if area.width == 0 {
             return;
         }
+        let style = if primary {
+            Style::default()
+                .fg(self.theme.bg)
+                .bg(self.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            // Quiet text actions: only the primary action gets a solid pill.
+            // This removes the wall of rectangular buttons from the old UI.
+            Style::default().fg(self.theme.dim)
+        };
         frame.render_widget(
-            Paragraph::new(label).alignment(Alignment::Center).style(
-                Style::default()
-                    .fg(if primary {
-                        self.theme.bg
-                    } else {
-                        self.theme.fg
-                    })
-                    .bg(if primary {
-                        self.theme.accent
-                    } else {
-                        self.theme.panel
-                    }),
-            ),
+            Paragraph::new(label)
+                .alignment(Alignment::Center)
+                .style(style),
             area,
         );
         self.hit(area, action);
@@ -1916,7 +1916,10 @@ impl App {
         .split(inner);
         let header = rows[0];
         frame.render_widget(
-            Paragraph::new("wocli / music").style(Style::default().fg(self.theme.accent).bold()),
+            Paragraph::new(Line::from(vec![
+                Span::styled("wocli", Style::default().fg(self.theme.accent).bold()),
+                Span::styled(" / music", Style::default().fg(self.theme.dim)),
+            ])),
             header,
         );
         let mut right = header.right();
@@ -1938,7 +1941,7 @@ impl App {
                 Action::Jobs,
                 false,
             ),
-            (lyrics_label, Action::Lyrics, self.full_lyrics),
+            (lyrics_label, Action::Lyrics, false),
             (
                 if compact { "搜索 /" } else { " 搜索 / " },
                 Action::Search,
@@ -2021,6 +2024,13 @@ impl App {
         }
         if rows[2].height > 0 {
             self.draw_spectrum(frame, rows[2]);
+        }
+        if rows[3].height > 0 {
+            frame.render_widget(
+                Paragraph::new("─".repeat(rows[3].width as usize))
+                    .style(Style::default().fg(self.theme.border)),
+                rows[3],
+            );
         }
         self.draw_transport(frame, rows[4]);
         if let Some(popup) = self.popup.clone() {
@@ -2238,7 +2248,7 @@ impl App {
                 Rect::new(x, top, 10.min(area.width), 1),
                 "▶ 播放全部",
                 Action::Play(0),
-                false,
+                true,
             );
             x += 11;
         }
@@ -2501,7 +2511,11 @@ impl App {
     }
     fn draw_lyrics(&mut self, frame: &mut Frame, area: Rect, full: bool) {
         frame.render_widget(
-            Block::default().style(Style::default().bg(self.theme.panel)),
+            Block::default().style(Style::default().bg(if full {
+                self.theme.bg
+            } else {
+                self.theme.panel
+            })),
             area,
         );
         let inner = area.inner(Margin::new(2, 1));
@@ -2532,7 +2546,7 @@ impl App {
         if let Some(track) = self.state.track.clone() {
             frame.render_widget(
                 Paragraph::new(track.title.clone())
-                    .style(Style::default().fg(self.theme.accent).bold()),
+                    .style(Style::default().fg(self.theme.fg).bold()),
                 Rect::new(inner.x, inner.y + 2, inner.width, 1),
             );
             if inner.height >= 8 {
@@ -2729,85 +2743,89 @@ impl App {
                     (self.visual_peaks[i] - self.visual_velocity[i] * dt).max(self.visual_bars[i]);
             }
         }
-        let graph_height = area.height.saturating_sub(1);
-        let band_width = (area.width / 8).max(1);
-        for i in 0..8 {
-            let x = area.x + i as u16 * band_width;
-            let width = band_width
-                .saturating_sub(1)
-                .max(1)
-                .min(area.right().saturating_sub(x));
-            let level = (self.visual_bars[i] * graph_height as f32).ceil() as u16;
-            let peak = (self.visual_peaks[i] * graph_height as f32).ceil() as u16;
-            for row in 0..graph_height {
-                let from_bottom = graph_height - row;
-                let text = if peak > 0 && from_bottom == peak && peak > level {
-                    "▀".repeat(width as usize)
-                } else if from_bottom <= level {
-                    "▇".repeat(width as usize)
+        // A slim, interpolated sparkline replaces the wall of solid blocks.
+        let y = area.y + 1;
+        let graph = Rect::new(area.x + 6, y, area.width.saturating_sub(16), 1);
+        if graph.width > 0 {
+            const GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            let cols = graph.width as usize;
+            let mut spark = String::with_capacity(cols * 3);
+            for col in 0..cols {
+                let pos = if cols > 1 {
+                    col as f32 / (cols - 1) as f32 * 7.
                 } else {
-                    String::new()
+                    0.
                 };
-                frame.render_widget(
-                    Paragraph::new(text).style(Style::default().fg(if i < 3 {
-                        self.theme.accent
-                    } else {
-                        self.theme.dim
-                    })),
-                    Rect::new(x, area.y + row, width, 1),
-                );
+                let low = (pos.floor() as usize).min(7);
+                let high = (low + 1).min(7);
+                let value = self.visual_bars[low] * (1. - pos.fract())
+                    + self.visual_bars[high] * pos.fract();
+                let index = ((value.clamp(0., 1.).sqrt() * 7.).round() as usize).min(7);
+                spark.push(GLYPHS[index]);
             }
+            let color = if self.visual_bars.iter().any(|v| *v > 0.01) {
+                self.theme.accent
+            } else {
+                self.theme.border
+            };
+            frame.render_widget(
+                Paragraph::new(spark).style(Style::default().fg(color)),
+                graph,
+            );
         }
         frame.render_widget(
-            Paragraph::new("低频                         高频   ·   V 关闭")
+            Paragraph::new("低频").style(Style::default().fg(self.theme.dim)),
+            Rect::new(area.x, y, 4.min(area.width), 1),
+        );
+        frame.render_widget(
+            Paragraph::new("V 收起")
+                .alignment(Alignment::Right)
                 .style(Style::default().fg(self.theme.dim)),
-            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+            Rect::new(area.right().saturating_sub(8), y, 8.min(area.width), 1),
         );
     }
     fn draw_transport(&mut self, frame: &mut Frame, area: Rect) {
-        let y = area.y + 1;
-        let title = self
-            .state
-            .track
-            .as_ref()
-            .map(|t| format!("{} · {}", t.title, t.artist))
-            .unwrap_or_default();
-        let status = if self.state.phase == "error" {
-            "播放失败 · Ctrl+R 重试"
-        } else if self.state.buffering {
-            "音频缓冲中"
-        } else if self.state.phase == "loading" {
-            "正在加载"
-        } else if self.state.phase == "paused" {
-            "已暂停"
-        } else if self.state.phase == "playing" {
-            "正在播放"
-        } else {
-            "未播放"
+        // One cohesive now-playing dock instead of isolated rectangles.
+        frame.render_widget(
+            Block::default().style(Style::default().bg(self.theme.panel).fg(self.theme.fg)),
+            area,
+        );
+        let (status, status_color) = match self.state.phase.as_str() {
+            "error" => ("播放失败 · Ctrl+R 重试", self.theme.bad),
+            "playing" if self.state.buffering => ("音频缓冲中", self.theme.accent),
+            "loading" => ("正在加载", self.theme.accent),
+            "paused" => ("已暂停", self.theme.dim),
+            "playing" => ("正在播放", self.theme.accent),
+            _ => ("未播放", self.theme.dim),
         };
-        let status_width = (status.width() as u16).min(area.width.saturating_sub(12));
+        let status_width = (status.width() as u16 + 2).min(area.width.saturating_sub(12));
         let title_width = area.width.saturating_sub(status_width + 1);
         let title_rect = Rect::new(area.x, area.y, title_width, 1);
-        let title = if title.is_empty() {
-            "选择一首歌开始播放".to_string()
+        let title_line = if let Some(track) = &self.state.track {
+            Line::from(vec![
+                Span::styled(
+                    track.title.clone(),
+                    Style::default().fg(self.theme.fg).bold(),
+                ),
+                Span::styled("  ·  ", Style::default().fg(self.theme.border)),
+                Span::styled(track.artist.clone(), Style::default().fg(self.theme.dim)),
+            ])
         } else {
-            title
+            Line::from(Span::styled(
+                "选择一首歌开始播放",
+                Style::default().fg(self.theme.dim),
+            ))
         };
-        frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(self.theme.accent)),
-            title_rect,
-        );
+        frame.render_widget(Paragraph::new(title_line), title_rect);
         if self.state.track.is_some() {
             self.hit(title_rect, Action::Lyrics);
         }
         frame.render_widget(
-            Paragraph::new(status)
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(if self.state.phase == "error" {
-                    self.theme.bad
-                } else {
-                    self.theme.dim
-                })),
+            Paragraph::new(Line::from(vec![
+                Span::styled("● ", Style::default().fg(status_color)),
+                Span::styled(status, Style::default().fg(status_color)),
+            ]))
+            .alignment(Alignment::Right),
             Rect::new(
                 area.right().saturating_sub(status_width),
                 area.y,
@@ -2815,11 +2833,13 @@ impl App {
                 1,
             ),
         );
+
+        let y = area.y + 1;
         let mut x = area.x;
         for (label, width, action, primary) in [
             (
                 "⏮".to_string(),
-                5,
+                3,
                 Action::Control(json!({"op":"prev"})),
                 false,
             ),
@@ -2831,27 +2851,21 @@ impl App {
                     _ => "播放",
                 })
                 .into(),
-                6,
+                7,
                 Action::Toggle,
                 true,
             ),
-            ("⏭".into(), 5, Action::Control(json!({"op":"next"})), false),
+            ("⏭".into(), 3, Action::Control(json!({"op":"next"})), false),
             (
                 if self.full_lyrics { "关闭" } else { "歌词" }.into(),
                 6,
                 Action::Lyrics,
-                self.full_lyrics,
-            ),
-            (
-                if self.state.liked { "♥" } else { "♡" }.into(),
-                4,
-                Action::Control(json!({"op":"like"})),
                 false,
             ),
             (
-                format!("{} ▾", mode_label(&self.state.mode)),
-                14,
-                Action::Mode,
+                if self.state.liked { "♥" } else { "♡" }.into(),
+                3,
+                Action::Control(json!({"op":"like"})),
                 false,
             ),
         ] {
@@ -2860,20 +2874,50 @@ impl App {
                 x += width + 1;
             }
         }
+        // Secondary controls sit right-aligned on wide terminals, leaving
+        // breathing room around the playback pill.
+        let cluster = 14 + 1 + 12;
+        let mut secondary_x = if area.width >= 60 {
+            area.right().saturating_sub(cluster)
+        } else {
+            x
+        };
+        let mode = format!("{} ▾", mode_label(&self.state.mode));
+        if secondary_x + 14 <= area.right() && (area.width < 60 || secondary_x >= x) {
+            self.button(
+                frame,
+                Rect::new(secondary_x, y, 14, 1),
+                &mode,
+                Action::Mode,
+                false,
+            );
+            secondary_x += 15;
+        }
         // Keep the volume controls together: partial groups look broken and
         // can leave a visible minus button without the matching plus button.
-        if x + 12 <= area.right() {
-            self.button(frame, Rect::new(x, y, 3, 1), "−", Action::Volume(-5), false);
-            x += 4;
+        if secondary_x + 12 <= area.right() && (area.width < 60 || secondary_x >= x) {
+            self.button(
+                frame,
+                Rect::new(secondary_x, y, 3, 1),
+                "−",
+                Action::Volume(-5),
+                false,
+            );
             frame.render_widget(
                 Paragraph::new(format!("{}%", self.state.volume))
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(self.theme.dim)),
-                Rect::new(x, y, 5, 1),
+                    .style(Style::default().fg(self.theme.fg)),
+                Rect::new(secondary_x + 3, y, 5, 1),
             );
-            x += 5;
-            self.button(frame, Rect::new(x, y, 3, 1), "+", Action::Volume(5), false);
+            self.button(
+                frame,
+                Rect::new(secondary_x + 9, y, 3, 1),
+                "+",
+                Action::Volume(5),
+                false,
+            );
         }
+
         let position = self
             .seek
             .as_ref()
@@ -2885,7 +2929,7 @@ impl App {
             .max(self.state.track.as_ref().map(|t| t.duration).unwrap_or(0.));
         let y = area.y + 2;
         frame.render_widget(
-            Paragraph::new(clock(position)).style(Style::default().fg(self.theme.dim)),
+            Paragraph::new(clock(position)).style(Style::default().fg(self.theme.accent).bold()),
             Rect::new(area.x, y, 5, 1),
         );
         let suffix = if self.state.phase == "loading" {
@@ -2931,17 +2975,36 @@ impl App {
             ),
         );
         self.timeline = Rect::new(area.x + 7, y, area.width.saturating_sub(width + 9), 1);
-        frame.render_widget(
-            Gauge::default()
-                .ratio(if duration > 0. {
-                    (position / duration).clamp(0., 1.)
+        let cells = self.timeline.width as usize;
+        if cells > 0 {
+            let ratio = if duration > 0. {
+                (position / duration).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let head = ((ratio * cells as f64).floor() as usize).min(cells);
+            let line = if head >= cells {
+                Line::from(Span::styled(
+                    "━".repeat(cells),
+                    Style::default().fg(self.theme.accent),
+                ))
+            } else {
+                let dot_color = if self.state.track.is_some() {
+                    self.theme.accent
                 } else {
-                    0.
-                })
-                .gauge_style(Style::default().fg(self.theme.accent).bg(self.theme.panel))
-                .label(""),
-            self.timeline,
-        );
+                    self.theme.border
+                };
+                Line::from(vec![
+                    Span::styled("━".repeat(head), Style::default().fg(self.theme.accent)),
+                    Span::styled("●", Style::default().fg(dot_color)),
+                    Span::styled(
+                        "─".repeat(cells.saturating_sub(head + 1)),
+                        Style::default().fg(self.theme.border),
+                    ),
+                ])
+            };
+            frame.render_widget(Paragraph::new(line), self.timeline);
+        }
         self.hit(self.timeline, Action::Seek);
     }
     fn draw_popup(&mut self, frame: &mut Frame, popup: Popup) {
@@ -2973,9 +3036,13 @@ impl App {
         frame.render_widget(Clear, rect);
         frame.render_widget(
             Block::default()
-                .title(format!(" {title} "))
+                .title(Line::from(Span::styled(
+                    format!("  {title}  "),
+                    Style::default().fg(self.theme.accent).bold(),
+                )))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(self.theme.dim))
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(self.theme.border))
                 .style(Style::default().bg(self.theme.panel).fg(self.theme.fg)),
             rect,
         );
