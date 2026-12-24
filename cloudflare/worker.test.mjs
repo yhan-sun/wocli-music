@@ -58,16 +58,28 @@ test('fixed repository, server-side redirects, sanitized metadata, cache, HEAD a
   } finally { globalThis.fetch = originFetch; cache.clear(); }
 });
 
-test('origin failures and forbidden redirects are not cached', async () => {
+test('cold edge with unavailable origin or forbidden redirects serves built-in stable release without caching failures', async () => {
   try {
     globalThis.fetch = async () => new Response('rate limited', {status:403});
-    assert.equal((await get('/api/releases/latest')).status, 502);
+    let result = await get('/api/releases/latest');
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('x-wocli-cache'), 'builtin');
+    let metadata = await result.json();
+    assert.equal(metadata.tag_name, 'v0.4.18');
+    assert.equal(metadata.assets.length, 9);
+    result = await get('/download/linux-x86_64');
+    assert.equal(result.status, 302);
+    assert.equal(result.headers.get('location'), '/releases/download/v0.4.18/wocli-music-0.4.18-linux-x86_64.tar.gz');
     assert.equal(cache.size, 0);
     globalThis.fetch = async () => new Response(null, {status:302, headers:{location:'https://untrusted.example/file'}});
-    assert.equal((await get('/api/releases/latest')).status, 502);
+    result = await get('/api/releases/latest');
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('x-wocli-cache'), 'builtin');
     assert.equal(cache.size, 0);
     globalThis.fetch = async () => Response.json({tag_name:'v0.4.0-beta.1', assets:[]});
-    assert.equal((await get('/api/releases/latest')).status, 502);
+    result = await get('/api/releases/latest');
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('x-wocli-cache'), 'builtin');
     assert.equal(cache.size, 0);
   } finally {globalThis.fetch = originFetch;}
 });

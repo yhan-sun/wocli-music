@@ -4,6 +4,10 @@ const PLATFORMS = ['windows-x86_64', 'macos-arm64', 'macos-x86_64', 'linux-x86_6
 const VERSION = 'v[0-9]+\\.[0-9]+\\.[0-9]+';
 const ASSET = new RegExp(`^/releases/download/(${VERSION})/(SHA256SUMS|wocli-music-([0-9]+\\.[0-9]+\\.[0-9]+)-(windows-x86_64|macos-arm64|macos-x86_64|linux-x86_64)(-sources)?\\.(zip|tar\\.gz))$`);
 const ORIGINS = new Set(['github.com', 'api.github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+// Last-resort version compiled into the Worker. Upstream is always preferred
+// so new releases propagate automatically; this keeps cold edges updatable
+// even when every GitHub egress path is temporarily failing.
+const BUILTIN_TAG = 'v0.4.18';
 // Versioned internal keys let a deployment replace an older cached response
 // without waiting for its previous edge TTL.
 const LATEST_FRESH = 'https://wocli.yhan.fun/api/releases/latest?cache=v3';
@@ -24,13 +28,13 @@ function home() {
   return reply(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>wocli-music 下载</title><main><h1>wocli-music 下载与更新</h1><p>官方发行版 · Cloudflare 分发</p><ul>${PLATFORMS.map(p => `<li><a href="/download/${p}">${p}</a> · <a href="/download/${p}?sources=1">对应源码</a></li>`).join('')}</ul><h2>Windows PowerShell</h2><pre>irm https://wocli.yhan.fun/install.ps1 | iex</pre><h2>macOS / Linux</h2><pre>curl -fsSL https://wocli.yhan.fun/install.sh | bash</pre><h2>更新</h2><p>新版客户端运行 <code>wocli update</code>。旧版若无法连接 GitHub，可重新运行上方安装命令。</p><p><a href="/api/releases/latest">最新版本与校验文件</a> · <a href="https://github.com/${REPO}">项目源码</a></p></main></html>`, 200, 'text/html; charset=utf-8', 300);
 }
 
-async function upstream(url) {
+async function upstream(url, timeoutMs = 60000) {
   // Follow GitHub's signed asset redirects on the server, never in the client.
   for (let n = 0; n < 6; n++) {
     if (url.protocol !== 'https:' || !ORIGINS.has(url.hostname)) throw new Error('Invalid origin');
     const result = await fetch(url.href, {
       redirect: 'manual', headers: {'User-Agent': 'wocli-distribution', 'Accept': url.hostname === 'api.github.com' ? 'application/vnd.github+json' : '*/*'},
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (![301, 302, 303, 307, 308].includes(result.status)) return result;
     const location = result.headers.get('location');
@@ -74,6 +78,10 @@ function latestReply(tag, assets, publishedAt) {
     html_url: 'https://wocli.yhan.fun/', assets,
   }, null, 2), 200, 'application/json; charset=utf-8', 600);
 }
+function deterministicRelease(tag) {
+  const names = ['SHA256SUMS', ...PLATFORMS.flatMap(platform => ['', '-sources'].map(suffix => `wocli-music-${tag.slice(1)}-${platform}${suffix}.${platform.startsWith('windows') ? 'zip' : 'tar.gz'}`))];
+  return latestReply(tag, names.map(name => ({name, browser_download_url: `https://wocli.yhan.fun/releases/download/${tag}/${name}`})));
+}
 
 async function latestFromRedirect() {
   // github.com/releases/latest is not subject to the public API's shared
@@ -82,7 +90,7 @@ async function latestFromRedirect() {
     if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 150));
     try {
       const redirect = await fetch(`https://github.com/${REPO}/releases/latest`, {
-        redirect: 'manual', headers: {'User-Agent': 'wocli-distribution'}, signal: AbortSignal.timeout(15000),
+        redirect: 'manual', headers: {'User-Agent': 'wocli-distribution'}, signal: AbortSignal.timeout(5000),
       });
       const location = redirect.headers.get('location');
       await redirect.body?.cancel();
@@ -90,8 +98,7 @@ async function latestFromRedirect() {
       const target = new URL(location, `https://github.com/${REPO}/releases/latest`);
       const tag = target.pathname.split('/').pop();
       if (target.origin !== 'https://github.com' || target.pathname !== `/${REPO}/releases/tag/${tag}` || !new RegExp(`^${VERSION}$`).test(tag)) continue;
-      const names = ['SHA256SUMS', ...PLATFORMS.flatMap(platform => ['', '-sources'].map(suffix => `wocli-music-${tag.slice(1)}-${platform}${suffix}.${platform.startsWith('windows') ? 'zip' : 'tar.gz'}`))];
-      return latestReply(tag, names.map(name => ({name, browser_download_url: `https://wocli.yhan.fun/releases/download/${tag}/${name}`})));
+      return deterministicRelease(tag);
     } catch { /* retry another independent upstream connection */ }
   }
   return null;
@@ -101,7 +108,7 @@ async function latestFromApi() {
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 150));
     try {
-      const source = await upstream(new URL(`https://api.github.com/repos/${REPO}/releases/latest`));
+      const source = await upstream(new URL(`https://api.github.com/repos/${REPO}/releases/latest`), 8000);
       if (!source.ok) { await source.body?.cancel(); continue; }
       const data = await source.json();
       if (!new RegExp(`^${VERSION}$`).test(data.tag_name) || data.draft || data.prerelease || !Array.isArray(data.assets)) continue;
@@ -132,8 +139,8 @@ async function latest(ctx) {
     if (stale) {
       return uncacheable(stale, {'X-Wocli-Cache': 'stale'});
     }
-    result = reply('Release API unavailable\n', 502);
-    result.headers.set('X-Wocli-Upstream', 'unavailable');
+    result = deterministicRelease(BUILTIN_TAG);
+    result.headers.set('X-Wocli-Cache', 'builtin');
     return result;
   }
   if (cache) {
