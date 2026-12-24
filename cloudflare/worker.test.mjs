@@ -65,11 +65,11 @@ test('cold edge with unavailable origin or forbidden redirects serves built-in s
     assert.equal(result.status, 200);
     assert.equal(result.headers.get('x-wocli-cache'), 'builtin');
     let metadata = await result.json();
-    assert.equal(metadata.tag_name, 'v0.4.18');
+    assert.equal(metadata.tag_name, 'v0.4.19');
     assert.equal(metadata.assets.length, 9);
     result = await get('/download/linux-x86_64');
     assert.equal(result.status, 302);
-    assert.equal(result.headers.get('location'), '/releases/download/v0.4.18/wocli-music-0.4.18-linux-x86_64.tar.gz');
+    assert.equal(result.headers.get('location'), '/releases/download/v0.4.19/wocli-music-0.4.19-linux-x86_64.tar.gz');
     assert.equal(cache.size, 0);
     globalThis.fetch = async () => new Response(null, {status:302, headers:{location:'https://untrusted.example/file'}});
     result = await get('/api/releases/latest');
@@ -131,10 +131,10 @@ test('last known good metadata is served during an upstream outage instead of 50
     };
     assert.equal((await get('/api/releases/latest')).status, 200);
     await Promise.all(tasks.splice(0));
-    assert.ok(cache.has('https://wocli.yhan.fun/api/releases/latest?cache=v3'));
-    assert.ok(cache.has('https://wocli.yhan.fun/__cache/latest-stale-v3'));
-    assert.equal(cache.get('https://wocli.yhan.fun/__cache/latest-stale-v3').headers.get('cache-control'), 'public, max-age=86400');
-    cache.delete('https://wocli.yhan.fun/api/releases/latest?cache=v3');
+    assert.ok(cache.has('https://wocli.yhan.fun/api/releases/latest?cache=v4'));
+    assert.ok(cache.has('https://wocli.yhan.fun/__cache/latest-stale-v4'));
+    assert.equal(cache.get('https://wocli.yhan.fun/__cache/latest-stale-v4').headers.get('cache-control'), 'public, max-age=86400');
+    cache.delete('https://wocli.yhan.fun/api/releases/latest?cache=v4');
     globalThis.fetch = async () => new Response('down', {status:503});
     const stale = await get('/api/releases/latest');
     assert.equal(stale.status, 200);

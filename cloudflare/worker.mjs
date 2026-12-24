@@ -7,12 +7,12 @@ const ORIGINS = new Set(['github.com', 'api.github.com', 'release-assets.githubu
 // Last-resort version compiled into the Worker. Upstream is always preferred
 // so new releases propagate automatically; this keeps cold edges updatable
 // even when every GitHub egress path is temporarily failing.
-const BUILTIN_TAG = 'v0.4.18';
+const BUILTIN_TAG = 'v0.4.19';
 // Versioned internal keys let a deployment replace an older cached response
 // without waiting for its previous edge TTL.
-const LATEST_FRESH = 'https://wocli.yhan.fun/api/releases/latest?cache=v3';
+const LATEST_FRESH = 'https://wocli.yhan.fun/api/releases/latest?cache=v4';
 // Internal cache key only. The public route remains exactly /api/releases/latest.
-const LATEST_STALE = 'https://wocli.yhan.fun/__cache/latest-stale-v3';
+const LATEST_STALE = 'https://wocli.yhan.fun/__cache/latest-stale-v4';
 
 function reply(body, status = 200, type = 'text/plain; charset=utf-8', ttl = 0) {
   return new Response(body, {status, headers: {'Content-Type': type, 'Cache-Control': ttl ? `public, max-age=${ttl}` : 'no-store', 'X-Content-Type-Options': 'nosniff'}});
