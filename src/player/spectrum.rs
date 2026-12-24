@@ -4,7 +4,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -79,31 +79,49 @@ impl Tap {
     }
 }
 fn bands(samples: &[f32; WINDOW], rate: f32) -> [f32; BANDS] {
-    // In-place radix-2 FFT. Average energy within each frequency range rather
-    // than sampling a single pitch, so ordinary music fills the display.
+    // In-place radix-2 FFT with static Hann/bit-reversal/twiddle tables.
+    // Earlier versions called sin_cos for every sample and every butterfly
+    // block; removing those transcendendentals from the audio analyzer is a
+    // larger win than hand-written intrinsics for a 512-point window.
+    static HANN: OnceLock<[f32; WINDOW]> = OnceLock::new();
+    static BITREV: OnceLock<[usize; WINDOW]> = OnceLock::new();
+    static TWIDDLES: OnceLock<[(f32, f32); WINDOW / 2]> = OnceLock::new();
+    let hann = HANN.get_or_init(|| {
+        std::array::from_fn(|n| {
+            0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / (WINDOW - 1) as f32).cos()
+        })
+    });
+    let bitrev = BITREV.get_or_init(|| {
+        std::array::from_fn(|n| n.reverse_bits() >> (usize::BITS - WINDOW.trailing_zeros()))
+    });
+    let twiddles = TWIDDLES.get_or_init(|| {
+        std::array::from_fn(|k| {
+            let angle = -std::f32::consts::TAU * k as f32 / WINDOW as f32;
+            (angle.cos(), angle.sin())
+        })
+    });
+    // Average energy within each frequency range rather than sampling one
+    // pitch, so ordinary music fills all display bands.
     let mut real = [0.; WINDOW];
     let mut imag = [0.; WINDOW];
     for (n, &sample) in samples.iter().enumerate() {
-        let index = n.reverse_bits() >> (usize::BITS - 9);
-        let window = 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / (WINDOW - 1) as f32).cos();
-        real[index] = sample * window;
+        real[bitrev[n]] = sample * hann[n];
     }
     let mut size = 2;
     while size <= WINDOW {
-        let angle = -std::f32::consts::TAU / size as f32;
-        let (step_im, step_re) = angle.sin_cos();
+        let half = size / 2;
+        let stride = WINDOW / size;
         for start in (0..WINDOW).step_by(size) {
-            let (mut wr, mut wi) = (1., 0.);
-            for j in 0..size / 2 {
+            for j in 0..half {
                 let a = start + j;
-                let b = a + size / 2;
+                let b = a + half;
+                let (wr, wi) = twiddles[j * stride];
                 let tr = wr * real[b] - wi * imag[b];
                 let ti = wr * imag[b] + wi * real[b];
                 real[b] = real[a] - tr;
                 imag[b] = imag[a] - ti;
                 real[a] += tr;
                 imag[a] += ti;
-                (wr, wi) = (wr * step_re - wi * step_im, wr * step_im + wi * step_re);
             }
         }
         size *= 2;
@@ -238,5 +256,22 @@ mod tests {
         }
         assert!(state.levels()[5] > 0.05);
         assert!(state.levels()[5] > state.levels()[1]);
+    }
+    #[test]
+    #[ignore = "manual micro-benchmark for DSP changes"]
+    fn benchmark_bands() {
+        let mut samples = [0.; WINDOW];
+        for (n, sample) in samples.iter_mut().enumerate() {
+            *sample = (std::f32::consts::TAU * 2200. * n as f32 / 12000.).sin() * 0.5;
+        }
+        let iterations = 20_000;
+        let start = std::time::Instant::now();
+        let mut checksum = 0f32;
+        for _ in 0..iterations {
+            checksum += bands(&samples, 12000.)[5];
+        }
+        let per_call = start.elapsed().as_nanos() as f64 / iterations as f64;
+        eprintln!("bands: {per_call:.1} ns/call (checksum {checksum})");
+        assert!(checksum.is_finite());
     }
 }
