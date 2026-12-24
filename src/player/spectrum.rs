@@ -51,6 +51,9 @@ pub(super) struct Tap {
     state: Arc<Spectrum>,
 }
 impl Tap {
+    pub fn is_enabled(&self) -> bool {
+        self.state.enabled.load(Ordering::Relaxed)
+    }
     pub fn sample(&mut self, sample: f32) {
         self.count += 1;
         self.frame_sum += if sample.is_finite() {
@@ -64,11 +67,6 @@ impl Tap {
         self.count = 0;
         let mono = self.frame_sum / self.channels as f32;
         self.frame_sum = 0.;
-        if !self.state.enabled.load(Ordering::Relaxed) {
-            self.frames = 0;
-            self.sum = 0.;
-            return;
-        }
         self.sum += mono;
         self.frames += 1;
         if self.frames == DECIMATE {

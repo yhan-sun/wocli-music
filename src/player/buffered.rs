@@ -37,6 +37,9 @@ pub(super) struct BufferedSource {
     tap: Option<super::spectrum::Tap>,
     wake_after: usize,
     consumed_since_wake: usize,
+    pending_progress: u64,
+    tap_enabled: bool,
+    tap_poll_remaining: u8,
 }
 impl BufferedSource {
     pub fn prepare(
@@ -144,6 +147,9 @@ impl BufferedSource {
                 tap,
                 wake_after,
                 consumed_since_wake: 0,
+                pending_progress: 0,
+                tap_enabled: state.spectrum.enabled.load(Ordering::Relaxed),
+                tap_poll_remaining: 0,
             },
             state,
         ))
@@ -152,11 +158,22 @@ impl BufferedSource {
         self.silent_remaining = self.channels as usize - 1;
         Some(0.0)
     }
+    /// Publish accumulated played samples in bounded batches. The audio
+    /// callback no longer issues one contended atomic RMW per sample.
+    fn flush_progress(&mut self) {
+        if self.pending_progress > 0 {
+            self.state
+                .samples
+                .fetch_add(self.pending_progress, Ordering::Relaxed);
+            self.pending_progress = 0;
+        }
+    }
 }
 impl Iterator for BufferedSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         if self.cancelled.load(Ordering::Relaxed) {
+            self.flush_progress();
             return None;
         }
         if self.silent_remaining > 0 {
@@ -173,6 +190,7 @@ impl Iterator for BufferedSource {
                 // Completion can be published after the first available-data snapshot.
                 if done && self.consumer.slots() < self.channels as usize {
                     self.state.buffering.store(false, Ordering::Release);
+                    self.flush_progress();
                     return None;
                 }
                 if !self.starved {
@@ -187,7 +205,13 @@ impl Iterator for BufferedSource {
             self.frame_remaining = self.channels as usize;
         }
         // A complete frame was checked above; the producer never removes samples.
-        let sample = self.consumer.pop().ok()?;
+        let sample = match self.consumer.pop() {
+            Ok(sample) => sample,
+            Err(_) => {
+                self.flush_progress();
+                return None;
+            }
+        };
         self.frame_remaining -= 1;
         self.consumed_since_wake += 1;
         if self.consumed_since_wake >= self.wake_after {
@@ -196,10 +220,21 @@ impl Iterator for BufferedSource {
                 decoder.unpark();
             }
         }
-        if let Some(tap) = &mut self.tap {
-            tap.sample(sample);
+        self.pending_progress += 1;
+        if self.pending_progress >= 256 {
+            self.flush_progress();
         }
-        self.state.samples.fetch_add(1, Ordering::Relaxed);
+        if self.tap_poll_remaining == 0 {
+            self.tap_enabled = self.tap.as_ref().is_some_and(|tap| tap.is_enabled());
+            self.tap_poll_remaining = 63;
+        } else {
+            self.tap_poll_remaining -= 1;
+        }
+        if self.tap_enabled {
+            if let Some(tap) = &mut self.tap {
+                tap.sample(sample);
+            }
+        }
         Some(sample)
     }
 }
@@ -219,6 +254,7 @@ impl Source for BufferedSource {
 }
 impl Drop for BufferedSource {
     fn drop(&mut self) {
+        self.flush_progress();
         self.cancelled.store(true, Ordering::Relaxed);
         if let Some(decoder) = self.state.decoder.get() {
             decoder.unpark();
@@ -331,6 +367,7 @@ mod tests {
         }
         let mut source = result.expect("device callback waited for the stalled decoder");
         callback.join().unwrap();
+        source.flush_progress();
         assert_eq!(samples.load(Ordering::Relaxed), 4000);
         assert!(state.buffering.load(Ordering::Acquire));
         assert_eq!(state.underruns.load(Ordering::Relaxed), 1);
@@ -442,5 +479,38 @@ mod tests {
                 && spectra.iter().all(|state| state.upgrade().is_none())
                 && cancellations.iter().all(|state| state.upgrade().is_none())
         });
+    }
+    #[test]
+    #[ignore = "manual micro-benchmark for realtime output hot path"]
+    fn benchmark_output_consumption() {
+        let count = 48_000 * 30;
+        let original: Vec<f32> = (0..count).map(|n| (n as f32 * 0.01).sin() * 0.25).collect();
+        let mut costs = Vec::new();
+        for _ in 0..9 {
+            let source = rodio::buffer::SamplesBuffer::new(1, 48_000, original.clone());
+            let (mut buffered, state) = BufferedSource::prepare(
+                Box::new(source),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            let start = Instant::now();
+            for _ in 0..count {
+                assert!(buffered.next().is_some());
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(buffered.next(), None);
+            assert_eq!(state.samples.load(Ordering::Relaxed), count as u64);
+            costs.push(elapsed.as_nanos() as f64 / count as f64);
+        }
+        costs.sort_by(f64::total_cmp);
+        eprintln!(
+            "consume: median {:.2} ns/sample, min {:.2}, max {:.2} ({} rounds, {} samples)",
+            costs[4],
+            costs[0],
+            costs[8],
+            costs.len(),
+            count
+        );
     }
 }
