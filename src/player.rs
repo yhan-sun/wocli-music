@@ -6,13 +6,15 @@ use rodio::{OutputStream, Sink, Source};
 mod buffered;
 mod spectrum;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufReader, Read, Seek},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        mpsc, Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -35,6 +37,11 @@ pub struct PreparedAudio {
     samples: Arc<AtomicU64>,
     samples_per_second: f64,
     buffer: Option<Arc<buffered::BufferState>>,
+}
+impl PreparedAudio {
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
 }
 struct PrimedSource {
     source: Box<dyn Source<Item = f32> + Send>,
@@ -218,10 +225,116 @@ pub fn current_default_device_name() -> Option<String> {
     device
 }
 
+enum GainFinish {
+    Hold,
+    Pause(f32),
+    Stop(Option<Arc<AtomicBool>>),
+}
+struct GainCommand {
+    sink: Arc<Sink>,
+    generation: Arc<AtomicU64>,
+    epoch: u64,
+    from: f32,
+    to: f32,
+    steps: u64,
+    finish: GainFinish,
+}
+/// A single idle-on-recv gain worker applies short anti-pop ramps outside the
+/// service event loop. Stale commands are discarded by comparing `epoch`.
+fn gain_worker() -> mpsc::Sender<GainCommand> {
+    let (tx, rx) = mpsc::channel::<GainCommand>();
+    thread::Builder::new()
+        .name("wocli-gain".into())
+        .spawn(move || {
+            while let Ok(command) = rx.recv() {
+                let mut current = command.epoch;
+                let mut stale = false;
+                for step in 1..=command.steps {
+                    if step > 0 {
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                    current = command.generation.load(Ordering::Acquire);
+                    if current != command.epoch {
+                        stale = true;
+                        break;
+                    }
+                    let f = step as f32 / command.steps as f32;
+                    let value = command.from + (command.to - command.from) * f;
+                    command.sink.set_volume(value);
+                }
+                if stale {
+                    continue;
+                }
+                match command.finish {
+                    GainFinish::Hold => {}
+                    GainFinish::Pause(target) => {
+                        if command.generation.load(Ordering::Acquire) == current {
+                            command.sink.pause();
+                            command.sink.set_volume(target);
+                        }
+                    }
+                    GainFinish::Stop(cancelled) => {
+                        if let Some(token) = cancelled {
+                            token.store(true, Ordering::Relaxed);
+                        }
+                        command.sink.stop();
+                    }
+                }
+            }
+        })
+        .expect("failed to start gain worker");
+    tx
+}
+
+/// The output callback updates the active slot before yielding a queued
+/// source's first sample. This lets the service switch metadata at the exact
+/// audio boundary without polling buffer emptiness or rebuilding the Sink.
+struct QueuedSource {
+    source: Box<dyn Source<Item = f32> + Send>,
+    slot: u64,
+    clock: Arc<AtomicU64>,
+}
+impl Iterator for QueuedSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.clock.store(self.slot, Ordering::Release);
+        self.source.next()
+    }
+}
+impl Source for QueuedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        self.source.current_span_len()
+    }
+    fn channels(&self) -> u16 {
+        self.source.channels()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.source.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+}
+struct QueuedAudio {
+    slot: u64,
+    duration: f64,
+    position: f64,
+    cancelled: Arc<AtomicBool>,
+    samples: Arc<AtomicU64>,
+    samples_per_second: f64,
+    buffer: Option<Arc<buffered::BufferState>>,
+}
+
 pub struct Player {
     stream: Option<OutputStream>,
     stream_device_name: Option<String>,
-    sink: Option<Sink>,
+    sink: Option<Arc<Sink>>,
+    gain_tx: mpsc::Sender<GainCommand>,
+    gain_generation: Arc<AtomicU64>,
+    audio_clock: Arc<AtomicU64>,
+    next_slot: u64,
+    current_slot: u64,
+    queued: VecDeque<QueuedAudio>,
     pub null: bool,
     duration: f64,
     base: f64,
@@ -241,6 +354,12 @@ impl Default for Player {
             stream: None,
             stream_device_name: None,
             sink: None,
+            gain_tx: gain_worker(),
+            gain_generation: Arc::new(AtomicU64::new(0)),
+            audio_clock: Arc::new(AtomicU64::new(0)),
+            next_slot: 0,
+            current_slot: 0,
+            queued: VecDeque::new(),
             null: std::env::var("WOCLI_AUDIO_OUTPUT").is_ok_and(|v| v == "null"),
             duration: 0.,
             base: 0.,
@@ -260,10 +379,21 @@ impl Player {
     #[cfg(test)]
     pub(crate) fn test_output(audio: PreparedAudio) -> (Self, impl Source<Item = f32>) {
         let (sink, output) = Sink::new();
-        sink.append(audio.source);
+        let clock = Arc::new(AtomicU64::new(1));
+        sink.append(QueuedSource {
+            source: audio.source,
+            slot: 1,
+            clock: clock.clone(),
+        });
         (
             Self {
-                sink: Some(sink),
+                sink: Some(Arc::new(sink)),
+                gain_tx: gain_worker(),
+                gain_generation: Arc::new(AtomicU64::new(0)),
+                audio_clock: clock,
+                next_slot: 1,
+                current_slot: 1,
+                queued: VecDeque::new(),
                 null: false,
                 duration: audio.duration,
                 base: audio.position,
@@ -310,12 +440,20 @@ impl Player {
         self.progress = Some((audio.samples, audio.samples_per_second));
         self.buffer = audio.buffer;
         if !self.null {
-            let sink = Sink::connect_new(self.stream.as_ref().unwrap().mixer());
+            let sink = Arc::new(Sink::connect_new(self.stream.as_ref().unwrap().mixer()));
             sink.set_volume(volume as f32 / 100.);
             if paused {
                 sink.pause();
             }
-            sink.append(audio.source);
+            self.audio_clock = Arc::new(AtomicU64::new(1));
+            self.next_slot = 1;
+            self.current_slot = 1;
+            self.queued.clear();
+            sink.append(QueuedSource {
+                source: audio.source,
+                slot: 1,
+                clock: self.audio_clock.clone(),
+            });
             self.sink = Some(sink);
         }
         self.started = Instant::now();
@@ -325,6 +463,56 @@ impl Player {
         self.last_samples_count = 0;
         self.last_samples_time = Instant::now();
         Ok(())
+    }
+    /// Append the prepared next track to the existing output queue so the
+    /// mixer moves to it at the exact sample boundary without recreating a Sink.
+    pub fn append_gapless(&mut self, audio: PreparedAudio) -> Result<()> {
+        if self.null || !self.loaded || self.paused || !self.queued.is_empty() {
+            return Err(Error::new("当前输出不可预排队"));
+        }
+        let Some(sink) = self.sink.clone() else {
+            return Err(Error::new("当前输出不可预排队"));
+        };
+        self.next_slot += 1;
+        let slot = self.next_slot;
+        sink.append(QueuedSource {
+            source: audio.source,
+            slot,
+            clock: self.audio_clock.clone(),
+        });
+        self.queued.push_back(QueuedAudio {
+            slot,
+            duration: audio.duration,
+            position: audio.position,
+            cancelled: audio.cancelled,
+            samples: audio.samples,
+            samples_per_second: audio.samples_per_second,
+            buffer: audio.buffer,
+        });
+        Ok(())
+    }
+    /// True once the output has consumed the final sample of the old source
+    /// and requested the first sample of the queued one.
+    pub fn take_gapless_boundary(&mut self) -> bool {
+        if self.null || self.sink.is_none() || self.queued.is_empty() {
+            return false;
+        }
+        let active = self.audio_clock.load(Ordering::Acquire);
+        if self.queued.front().is_none_or(|audio| audio.slot != active) {
+            return false;
+        }
+        let next = self.queued.pop_front().expect("front checked above");
+        // Dropping the old token does not stop a naturally finished source;
+        // its queued successor now owns the current cancellation/progress state.
+        self.current_slot = next.slot;
+        self.duration = next.duration;
+        self.base = next.position;
+        self.cancelled = Some(next.cancelled);
+        self.progress = Some((next.samples, next.samples_per_second));
+        self.buffer = next.buffer;
+        self.last_samples_count = 0;
+        self.last_samples_time = Instant::now();
+        true
     }
     pub fn position(&self) -> f64 {
         if !self.loaded {
@@ -353,16 +541,21 @@ impl Player {
     }
     pub fn pause(&mut self, paused: bool) {
         let position = self.position();
-        if let Some(sink) = &self.sink {
+        self.gain_generation.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.gain_generation.load(Ordering::Acquire);
+        if let Some(sink) = self.sink.clone() {
             if paused {
                 if self.stream.is_some() && self.volume > 0 && !sink.empty() {
                     let target_vol = self.volume as f32 / 100.;
-                    for step in (0..=4).rev() {
-                        sink.set_volume(target_vol * (step as f32 / 4.0));
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                    sink.pause();
-                    sink.set_volume(target_vol);
+                    let _ = self.gain_tx.send(GainCommand {
+                        sink,
+                        generation: self.gain_generation.clone(),
+                        epoch,
+                        from: target_vol,
+                        to: 0.,
+                        steps: 4,
+                        finish: GainFinish::Pause(target_vol),
+                    });
                 } else {
                     sink.pause();
                 }
@@ -370,10 +563,15 @@ impl Player {
                 let target_vol = self.volume as f32 / 100.;
                 sink.set_volume(0.0);
                 sink.play();
-                for step in 1..=4 {
-                    std::thread::sleep(Duration::from_millis(4));
-                    sink.set_volume(target_vol * (step as f32 / 4.0));
-                }
+                let _ = self.gain_tx.send(GainCommand {
+                    sink,
+                    generation: self.gain_generation.clone(),
+                    epoch,
+                    from: 0.,
+                    to: target_vol,
+                    steps: 4,
+                    finish: GainFinish::Hold,
+                });
             } else {
                 sink.play();
             }
@@ -409,7 +607,7 @@ impl Player {
     }
     pub fn set_visualizer(&self, enabled: bool) {
         if let Some(buffer) = &self.buffer {
-            buffer.spectrum.enabled.store(enabled, Ordering::Relaxed);
+            buffer.spectrum.set_enabled(enabled);
         }
     }
     pub fn spectrum(&self) -> [f32; spectrum::BANDS] {
@@ -505,18 +703,32 @@ impl Player {
         false
     }
     pub fn stop(&mut self) {
-        if let Some(cancelled) = self.cancelled.take() {
-            cancelled.store(true, Ordering::Relaxed);
+        let cancelled = self.cancelled.take();
+        for queued in self.queued.drain(..) {
+            queued.cancelled.store(true, Ordering::Relaxed);
         }
+        self.gain_generation.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.gain_generation.load(Ordering::Acquire);
         if let Some(sink) = self.sink.take() {
             if self.stream.is_some() && !self.paused && self.volume > 0 && !sink.empty() {
                 let target_vol = self.volume as f32 / 100.;
-                for step in (0..=3).rev() {
-                    sink.set_volume(target_vol * (step as f32 / 3.0));
-                    std::thread::sleep(Duration::from_millis(4));
+                let _ = self.gain_tx.send(GainCommand {
+                    sink,
+                    generation: self.gain_generation.clone(),
+                    epoch,
+                    from: target_vol,
+                    to: 0.,
+                    steps: 4,
+                    finish: GainFinish::Stop(cancelled),
+                });
+            } else {
+                if let Some(token) = cancelled {
+                    token.store(true, Ordering::Relaxed);
                 }
+                sink.stop();
             }
-            sink.stop();
+        } else if let Some(token) = cancelled {
+            token.store(true, Ordering::Relaxed);
         }
         self.loaded = false;
         self.progress = None;
@@ -557,6 +769,41 @@ pub(crate) fn test_wav(seconds: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_audio(value: f32, count: usize) -> PreparedAudio {
+        let samples = Arc::new(AtomicU64::new(0));
+        PreparedAudio {
+            source: Box::new(rodio::buffer::SamplesBuffer::new(
+                1,
+                8000,
+                vec![value; count],
+            )),
+            duration: count as f64 / 8000.,
+            position: 0.,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            samples,
+            samples_per_second: 8000.,
+            buffer: None,
+        }
+    }
+    #[test]
+    fn queued_audio_hands_off_without_replacing_the_sink_or_inserting_samples() {
+        let (mut player, mut output) = Player::test_output(sample_audio(0.25, 16));
+        player.append_gapless(sample_audio(0.5, 16)).unwrap();
+        let old_sink = player.sink.clone().unwrap();
+        for _ in 0..16 {
+            assert_eq!(output.next(), Some(0.25));
+        }
+        assert!(!player.take_gapless_boundary());
+        assert_eq!(output.next(), Some(0.5));
+        assert!(player.take_gapless_boundary());
+        assert!(Arc::ptr_eq(&old_sink, player.sink.as_ref().unwrap()));
+        assert_eq!(player.duration(), 16. / 8000.);
+        assert_eq!(player.position(), 0.);
+        let rest: Vec<_> = output.by_ref().take(15).collect();
+        assert_eq!(rest, vec![0.5; 15]);
+        // Sink::new keeps its internal queue alive with zeros after exhaustion.
+        assert_eq!(output.next(), Some(0.0));
+    }
     #[test]
     fn prepared_decoder_seeks_backwards_and_decodes_remaining_samples() {
         let dir = tempfile::tempdir().unwrap();
@@ -603,7 +850,13 @@ mod tests {
         let (sink, output) = Sink::new();
         sink.append(audio.source);
         let player = Player {
-            sink: Some(sink),
+            sink: Some(Arc::new(sink)),
+            gain_tx: gain_worker(),
+            gain_generation: Arc::new(AtomicU64::new(0)),
+            audio_clock: Arc::new(AtomicU64::new(0)),
+            next_slot: 0,
+            current_slot: 0,
+            queued: VecDeque::new(),
             null: false,
             duration: audio.duration,
             loaded: true,

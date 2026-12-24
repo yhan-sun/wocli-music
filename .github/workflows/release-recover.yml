@@ -1,0 +1,73 @@
+name: Publish verified release artifacts
+
+# Recovery path when GitHub cancels one platform merely for waiting in the
+# hosted-runner queue. The build run must be a successful workflow_dispatch with
+# publish=false; this job only collects, verifies and publishes its artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Build native release run ID (with publish=false)
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify source revision and successful build run
+        run: |
+          gh run view "$RUN_ID" --json conclusion,headSha,event \
+            --jq 'select(.conclusion == "success" and .headSha == "'"$(git rev-parse HEAD)"'") | .conclusion' \
+            | grep -qx success
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -f "docs/releases/v$VERSION.md"
+      - name: Download every platform artifact
+        run: |
+          mkdir -p dist widget-dist
+          for platform in linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
+            gh run download "$RUN_ID" -n "native-$platform" -D dist
+          done
+          gh run download "$RUN_ID" -n widgets-preview-windows-x86_64 -D widget-dist
+      - name: Verify checksums and collect release manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          version = next(line.split('"')[1] for line in Path('Cargo.toml').read_text().splitlines() if line.startswith('version = '))
+          root = Path('dist')
+          archives = sorted(root.glob('*.tar.gz')) + sorted(root.glob('*.zip'))
+          assert len(archives) == 8, [p.name for p in archives]
+          assert all(f'-{version}-' in p.name for p in archives)
+          for archive in archives:
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              assert archive.with_suffix(archive.suffix + '.sha256').read_text().split()[0] == digest
+          previews = list(Path('widget-dist').glob('*.zip'))
+          assert len(previews) == 1, previews
+          assert previews[0].name == f'wocli-system-widgets-preview-{version}-windows-x86_64.zip'
+          previews[0].rename(root / previews[0].name)
+          archives.append(root / previews[0].name)
+          (root / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in archives))
+          PY
+      - name: Publish as latest stable
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          gh release create "v$VERSION" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            --draft --target "$(git rev-parse HEAD)" \
+            --title "wocli-music v$VERSION · Native Rust" \
+            --notes-file "docs/releases/v$VERSION.md"
+          gh release edit "v$VERSION" --draft=false --latest

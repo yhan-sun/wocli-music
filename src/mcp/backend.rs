@@ -72,6 +72,23 @@ impl Backend {
         ipc::request(&self.paths, value, autostart)?
             .ok_or_else(|| Error::coded("daemon_stopped", "播放器后台未运行，请先播放歌曲"))
     }
+    fn request_light(
+        &self,
+        mut value: Value,
+        autostart: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
+        value["reply"] = json!("light");
+        self.request(value, autostart, cancelled)
+    }
+    fn download_jobs(&self, cancelled: &AtomicBool) -> Result<Vec<Value>> {
+        Ok(
+            self.request(json!({"op":"downloads_snapshot"}), false, cancelled)?["jobs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
     fn raw_status(&self) -> Result<Option<Value>> {
         ipc::request(&self.paths, json!({"op":"status_light"}), false)
     }
@@ -205,14 +222,15 @@ impl Backend {
                         cancelled,
                     );
                 }
-                let saved = Store::open(&self.paths)?
-                    .load::<Value>("queue")?
-                    .unwrap_or(json!({"tracks":[],"index":0}));
-                let tracks = saved["tracks"].as_array().cloned().unwrap_or_default();
+                let (tracks, saved_index) = Store::open(&self.paths)?.load_queue()?;
+                let tracks: Vec<Value> = tracks
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<_, _>>()?;
                 let index = if tracks.is_empty() {
                     None
                 } else {
-                    let index = saved["index"].as_i64().unwrap_or(0).max(0) as usize;
+                    let index = saved_index.max(0) as usize;
                     Some(index.min(tracks.len() - 1) + 1)
                 };
                 let mut result = page(tracks, a.offset, a.limit)?;
@@ -253,7 +271,7 @@ impl Backend {
                         } else {
                             json!({"op":"queue_add","tracks":tracks,"next":false})
                         };
-                        let state = self.request(request, true, cancelled)?;
+                        let state = self.request_light(request, true, cancelled)?;
                         self.summary(Some(state))
                     }
                 }
@@ -353,7 +371,7 @@ impl Backend {
                 if !tracks.is_empty() {
                     command["tracks"] = json!(tracks);
                 }
-                let result = self.request(command, true, cancelled)?;
+                let result = self.request_light(command, true, cancelled)?;
                 self.summary(Some(result))
             }
             "control_playback" => {
@@ -385,7 +403,7 @@ impl Backend {
                 if value["op"] == "stop" && self.raw_status()?.is_none() {
                     return self.summary(None);
                 }
-                let result = self.request(value, false, cancelled)?;
+                let result = self.request_light(value, false, cancelled)?;
                 self.summary(Some(result))
             }
             "manage_queue" => {
@@ -411,7 +429,7 @@ impl Backend {
                     }
                     Queue::Clear => json!({"op":"queue_clear"}),
                 };
-                let state = self.request(request, true, cancelled)?;
+                let state = self.request_light(request, true, cancelled)?;
                 self.summary(Some(state))
             }
             "set_favorite" => {
@@ -446,16 +464,16 @@ impl Backend {
                     .map(Quality::as_str)
                     .map(str::to_owned)
                     .unwrap_or(self.paths.settings()?.quality);
-                let result=self.request(json!({"op":"download","track":track,"directory":directory,"quality":quality,"lyrics":a.lyrics,"force":a.overwrite,"direct":self.direct}),true,cancelled)?;
-                let job = result["downloads"]
-                    .as_array()
-                    .and_then(|jobs| {
-                        jobs.iter().rev().find(|j| {
-                            j["track"]["id"] == track.id
-                                && j["requested_quality"] == quality
-                                && j["directory"] == directory.to_string_lossy().as_ref()
-                                && j["lyrics"] == a.lyrics
-                        })
+                let _ = self.request_light(json!({"op":"download","track":track,"directory":directory,"quality":quality,"lyrics":a.lyrics,"force":a.overwrite,"direct":self.direct}),true,cancelled)?;
+                let jobs = self.download_jobs(cancelled)?;
+                let job = jobs
+                    .iter()
+                    .rev()
+                    .find(|j| {
+                        j["track"]["id"] == track.id
+                            && j["requested_quality"] == quality
+                            && j["directory"] == directory.to_string_lossy().as_ref()
+                            && j["lyrics"] == a.lyrics
                     })
                     .cloned()
                     .ok_or_else(|| Error::new("下载任务未创建"))?;
@@ -468,10 +486,11 @@ impl Backend {
                     DownloadControl::Retry { job_id } => ("download_retry", job_id),
                 };
                 text(&id, "job_id", 100)?;
-                let result = self.request(json!({"op":op,"id":id}), false, cancelled)?;
-                let job = result["downloads"]
-                    .as_array()
-                    .and_then(|jobs| jobs.iter().find(|j| j["id"] == id))
+                let _ = self.request_light(json!({"op":op,"id":id}), false, cancelled)?;
+                let jobs = self.download_jobs(cancelled)?;
+                let job = jobs
+                    .iter()
+                    .find(|j| j["id"] == id)
                     .cloned()
                     .ok_or_else(|| Error::new("找不到下载任务"))?;
                 Ok(json!({"job_id":id,"job":job}))
@@ -541,7 +560,7 @@ impl Backend {
                 if tracks.is_empty() {
                     return Err(Error::new("歌单为空"));
                 }
-                let result=self.request(json!({"op":"play","tracks":tracks,"index":0,"quality":quality.map(Quality::as_str),"direct":self.direct}),true,cancelled)?;
+                let result=self.request_light(json!({"op":"play","tracks":tracks,"index":0,"quality":quality.map(Quality::as_str),"direct":self.direct}),true,cancelled)?;
                 self.summary(Some(result))
             }
         }
@@ -565,7 +584,7 @@ impl Backend {
         Paths::validate(&settings)?;
         check(cancelled)?;
         if self.raw_status()?.is_some() {
-            self.request(
+            self.request_light(
                 json!({"op":"config","key":key,"value":value}),
                 false,
                 cancelled,

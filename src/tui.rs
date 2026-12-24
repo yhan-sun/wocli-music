@@ -334,9 +334,7 @@ impl App {
                 app.view = View::Folder(name);
             }
         }
-        if let Some(queue) = app.store.load::<Value>("queue")? {
-            app.state.queue = serde_json::from_value(queue["tracks"].clone()).unwrap_or_default();
-        }
+        app.state.queue = app.store.load_queue()?.0;
         app.reload()?;
         Ok(app)
     }
@@ -401,7 +399,11 @@ impl App {
             self.pending_lyrics_revision = Some(self.state.lyrics_revision);
             self.send(json!({"op":"lyrics_snapshot_full"}));
         }
-        if self.synced_downloads_revision != self.state.downloads_revision
+        // Download snapshots can be large and change on every received chunk.
+        // Keep only the scalar counters from polling until the Jobs panel is
+        // actually visible; opening it requests the current revision.
+        if matches!(self.popup, Some(Popup::Jobs(_)))
+            && self.synced_downloads_revision != self.state.downloads_revision
             && self.pending_downloads_revision != Some(self.state.downloads_revision)
         {
             self.pending_downloads_revision = Some(self.state.downloads_revision);
@@ -593,7 +595,10 @@ impl App {
     fn notice(&mut self, value: impl Into<String>) {
         self.toast = Some((value.into(), Instant::now()));
     }
-    fn send(&self, value: Value) {
+    fn send(&self, mut value: Value) {
+        if value.get("reply").is_none() {
+            value["reply"] = json!("light");
+        }
         let _ = self.tx.send(Request {
             value,
             start: true,
@@ -820,7 +825,10 @@ impl App {
                 self.nav_focus = false;
                 self.last_click = None;
             }
-            Action::Jobs => self.popup = Some(Popup::Jobs(0)),
+            Action::Jobs => {
+                self.popup = Some(Popup::Jobs(0));
+                self.sync_heavy_snapshots();
+            }
             Action::Help => self.popup = Some(Popup::Help(0)),
             Action::ThemeMenu => {
                 let items: Vec<_> = crate::theme::THEMES
@@ -851,10 +859,9 @@ impl App {
                 self.theme = crate::theme::Theme::from_id(&self.theme_id);
                 let name = crate::theme::Theme::name_of(&self.theme_id);
                 self.notice(format!("已切换主题：{name}"));
-                if let Ok(mut settings) = self.paths.settings() {
-                    settings.theme = self.theme_id.clone();
-                    let _ = self.paths.save_settings(&settings);
-                }
+                // The daemon is the single runtime settings writer. TUI paints
+                // optimistically and any full-status response reflects the
+                // committed value; this avoids lost updates to concurrent keys.
                 self.send(json!({"op":"config","key":"theme","value":&self.theme_id}));
             }
             Action::Play(index) => {
@@ -3325,6 +3332,7 @@ impl Drop for TerminalGuard {
 }
 fn request_message(paths: &Paths, request: Request) -> Message {
     let op = request.value["op"].as_str().unwrap_or_default().to_string();
+    let want_light = request.value["reply"].as_str() == Some("light");
     let message = match ipc::request(paths, request.value, request.start) {
         Ok(Some(value)) => match op.as_str() {
             "status_light" => serde_json::from_value::<LightStatus>(value)
@@ -3340,6 +3348,9 @@ fn request_message(paths: &Paths, request: Request) -> Message {
                 serde_json::from_value::<DownloadsSnapshot>(value)
                     .map_err(|error| error.to_string()),
             ),
+            _ if want_light => serde_json::from_value::<LightStatus>(value)
+                .map(|light| Message::Light(Box::new(light)))
+                .unwrap_or_else(|error| Message::Error(error.to_string())),
             _ => match serde_json::from_value::<Status>(value) {
                 Ok(state) => Message::State(Box::new(state)),
                 Err(error) => Message::Error(error.to_string()),
@@ -4540,12 +4551,12 @@ mod interaction_tests {
             .collect();
         assert_eq!(
             initial,
-            vec![
-                json!("queue_snapshot"),
-                json!("lyrics_snapshot_full"),
-                json!("downloads_snapshot")
-            ]
+            vec![json!("queue_snapshot"), json!("lyrics_snapshot_full")]
         );
+        // Download history is fetched only when its panel is opened.
+        app.act(Action::Jobs).unwrap();
+        let downloads = rx.try_recv().unwrap().value;
+        assert_eq!(downloads["op"], "downloads_snapshot");
         assert_eq!(app.state.phase, "playing");
         assert_eq!(app.state.volume, 42);
         assert_eq!(app.state.session, "session-a");
@@ -4635,7 +4646,10 @@ mod interaction_tests {
         app.act(Action::Volume(5)).unwrap();
         let first = rx.try_recv().unwrap().value;
         let second = rx.try_recv().unwrap().value;
-        assert_eq!(first, json!({"op":"volume_delta","delta":5}));
+        assert_eq!(
+            first,
+            json!({"op":"volume_delta","delta":5,"reply":"light"})
+        );
         assert_eq!(second, first);
 
         app.act(Action::Play(1)).unwrap();

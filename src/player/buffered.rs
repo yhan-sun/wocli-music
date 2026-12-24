@@ -6,7 +6,7 @@ use rtrb::{Consumer, RingBuffer};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ pub(super) struct BufferState {
     pub done: AtomicBool,
     pub format_error: AtomicBool,
     pub spectrum: Arc<super::spectrum::Spectrum>,
+    decoder: OnceLock<thread::Thread>,
 }
 pub(super) struct BufferedSource {
     consumer: Consumer<f32>,
@@ -34,6 +35,8 @@ pub(super) struct BufferedSource {
     rebuffer_target: usize,
     starved: bool,
     tap: Option<super::spectrum::Tap>,
+    wake_after: usize,
+    consumed_since_wake: usize,
 }
 impl BufferedSource {
     pub fn prepare(
@@ -51,6 +54,12 @@ impl BufferedSource {
         let capacity = (per_second.saturating_mul(4)).clamp(4096, 2 * 1024 * 1024);
         let capacity = capacity - capacity % channels as usize;
         let target = per_second.min(capacity / 2).max(channels as usize);
+        // Wake the decoder once roughly 50 ms of output has been consumed.
+        // It then refills the free space and parks again instead of polling
+        // every 2 ms for the whole duration of a song.
+        let wake_after = (per_second / 20)
+            .max(channels as usize * 256)
+            .min(capacity / 4);
         let (mut producer, consumer) = RingBuffer::new(capacity);
         let (tap, spectrum) = match super::spectrum::start(rate, channels) {
             Ok((tap, state)) => (Some(tap), state),
@@ -69,13 +78,17 @@ impl BufferedSource {
         thread::Builder::new()
             .name("wocli-pcm-decoder".into())
             .spawn(move || {
+                let _ = worker.decoder.set(thread::current());
                 'decode: loop {
                     if cancel.load(Ordering::Relaxed) || producer.is_abandoned() {
                         break;
                     }
                     let slots = producer.slots();
                     if slots == 0 {
-                        thread::sleep(Duration::from_millis(2));
+                        // The consumer unparks us after draining a batch.
+                        // A bounded park also lets cancellation/abandonment
+                        // retire a paused or dropped source promptly.
+                        thread::park_timeout(Duration::from_millis(500));
                         continue;
                     }
                     let mut produced = 0;
@@ -129,6 +142,8 @@ impl BufferedSource {
                 rebuffer_target: target,
                 starved: false,
                 tap,
+                wake_after,
+                consumed_since_wake: 0,
             },
             state,
         ))
@@ -174,6 +189,13 @@ impl Iterator for BufferedSource {
         // A complete frame was checked above; the producer never removes samples.
         let sample = self.consumer.pop().ok()?;
         self.frame_remaining -= 1;
+        self.consumed_since_wake += 1;
+        if self.consumed_since_wake >= self.wake_after {
+            self.consumed_since_wake = 0;
+            if let Some(decoder) = self.state.decoder.get() {
+                decoder.unpark();
+            }
+        }
         if let Some(tap) = &mut self.tap {
             tap.sample(sample);
         }
@@ -198,6 +220,9 @@ impl Source for BufferedSource {
 impl Drop for BufferedSource {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(decoder) = self.state.decoder.get() {
+            decoder.unpark();
+        }
     }
 }
 

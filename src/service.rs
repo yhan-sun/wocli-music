@@ -224,10 +224,14 @@ struct PreloadState {
     index: usize,
     cancelled: Arc<AtomicBool>,
 }
-#[derive(Serialize, Deserialize, Default)]
-struct Queue {
-    tracks: Vec<Track>,
-    index: i64,
+struct QueuedNext {
+    index: usize,
+    quality: String,
+    source: String,
+    audio_input: AudioInput,
+    prepared_cancel: Arc<AtomicBool>,
+    cache: Option<PathBuf>,
+    lyrics: Option<String>,
 }
 struct Call {
     value: Value,
@@ -250,6 +254,7 @@ enum Event {
     JobPhase(String, u64, String, String),
     JobDone(String, u64, Result<(String, String)>),
     PreloadReady(u64, usize, Result<PreloadedTrack>),
+    PreloadLyrics(u64, usize, Result<String>),
 }
 struct JobControl {
     cancelled: Arc<AtomicBool>,
@@ -314,7 +319,7 @@ struct Service {
     reattach_pending: bool,
     seek_cancelled: Arc<AtomicBool>,
     seek_serial: u64,
-    pending_seek: Option<(Instant, Sender<Result<Value>>)>,
+    pending_seek: Option<(Instant, Sender<Result<Value>>, bool)>,
     stream_retries: u8,
     failed_indices: HashSet<usize>,
     jobs: Vec<Job>,
@@ -334,15 +339,19 @@ struct Service {
     preload_blocked: bool,
     preload: Option<PreloadState>,
     preloaded: Option<PreloadedTrack>,
+    queued_next: Option<QueuedNext>,
+    pending_restart: Option<bool>,
+    prefetched_lyrics: Option<(String, String)>,
+    prefetch_lyric_serial: u64,
 }
 impl Service {
     fn new(paths: Paths, tx: Sender<Event>, quit: Arc<AtomicBool>) -> Result<Self> {
         let store = Store::open(&paths)?;
         let settings = paths.settings()?;
-        let saved = store.load::<Queue>("queue")?.unwrap_or_default();
-        let index = (saved.index.max(0) as usize).min(saved.tracks.len().saturating_sub(1));
+        let (saved_tracks, saved_index) = store.load_queue()?;
+        let index = (saved_index.max(0) as usize).min(saved_tracks.len().saturating_sub(1));
         let mut shuffle = Shuffle::default();
-        shuffle.reset(saved.tracks.len(), index);
+        shuffle.reset(saved_tracks.len(), index);
         let cache_dir = paths.home.join("cache-rust");
         fs::create_dir_all(&cache_dir)?;
         for file in fs::read_dir(&cache_dir)?.flatten() {
@@ -356,7 +365,7 @@ impl Service {
             requested_quality: settings.quality.clone(),
             settings,
             player: Player::default(),
-            queue: saved.tracks,
+            queue: saved_tracks,
             index,
             phase: "stopped".into(),
             pause_after_load: false,
@@ -411,6 +420,10 @@ impl Service {
             preload_blocked: false,
             preload: None,
             preloaded: None,
+            queued_next: None,
+            pending_restart: None,
+            prefetched_lyrics: None,
+            prefetch_lyric_serial: 0,
         })
     }
     fn current(&self) -> Option<&Track> {
@@ -581,6 +594,17 @@ impl Service {
             downloads_revision: self.downloads_revision,
         }
     }
+    /// Keep the full status response as the compatibility default for CLI and
+    /// older clients. Polling/control surfaces opt into the compact form.
+    fn reply_for(&self, request: &Value) -> Result<Value> {
+        if request["reply"].as_str() == Some("light") {
+            Ok(serde_json::to_value(
+                self.light_status(request["lyrics"].as_bool() == Some(true)),
+            )?)
+        } else {
+            Ok(serde_json::to_value(self.status())?)
+        }
+    }
     // The system component needs one current line, not the queue, download
     // history or full LRC on every poll. Keep concealed/stopped metadata out of
     // this response, even if a provider has a stale display request in flight.
@@ -613,13 +637,14 @@ impl Service {
         })
     }
     fn persist(&self) -> Result<()> {
-        self.store.save(
-            "queue",
-            &Queue {
-                tracks: self.queue.clone(),
-                index: self.index as i64,
-            },
-        )
+        // Content changes are rare: save both halves atomically and drop the
+        // legacy monolithic row so upgrades cannot resurrect stale tracks.
+        self.store.save_queue(&self.queue, self.index)
+    }
+    fn persist_index(&self) -> Result<()> {
+        // Starting/retrying/advancing only changes the cursor. Avoid cloning
+        // and rewriting a multi-megabyte queue on every track boundary.
+        self.store.save_queue_index(self.index)
     }
     fn cancel_preload(&mut self) {
         self.preload_blocked = false;
@@ -631,9 +656,28 @@ impl Service {
                 let _ = fs::remove_file(path);
             }
         }
+        if let Some(next) = self.queued_next.take() {
+            // Sink queue entries cannot be removed individually. Stop the
+            // output immediately (gain fade remains bounded at 16 ms) and let
+            // the next tick restart the current track only if transport edits
+            // invalidated a source that was already committed to the mixer.
+            next.prepared_cancel.store(true, Ordering::Relaxed);
+            if let Some(coord) = next.audio_input.stream {
+                coord.mark_cancelled();
+            }
+            if let Some(path) = next.cache {
+                let _ = fs::remove_file(path);
+            }
+            let paused = self.phase == "paused";
+            if (paused || self.phase == "playing") && !self.player.null {
+                self.player.stop();
+                self.pending_restart = Some(paused || self.boss);
+            }
+        }
     }
     fn stop(&mut self) {
         self.cancel_preload();
+        self.pending_restart = None;
         self.cancelled.store(true, Ordering::Relaxed);
         self.lyric_cancelled.store(true, Ordering::Relaxed);
         self.prepare_cancelled.store(true, Ordering::Relaxed);
@@ -747,7 +791,7 @@ impl Service {
             .home
             .join("cache-rust")
             .join(format!("play-{}-{generation}", std::process::id()));
-        self.persist()?;
+        self.persist_index()?;
         if !self.pool.execute(move || {
             if cancelled.load(Ordering::Relaxed) {
                 return;
@@ -927,6 +971,147 @@ impl Service {
         }
         self.begin(index, self.settings.quality.clone())
     }
+    /// Missing lyrics are fetched concurrently with the next track's network
+    /// read, on the shared worker pool, without delaying audio readiness.
+    fn prefetch_lyrics_for(&mut self, index: usize) {
+        let Some(track) = self.queue.get(index).cloned() else {
+            return;
+        };
+        if !track.path.is_empty()
+            || self
+                .store
+                .lyric(&track.id)
+                .is_ok_and(|text| !text.is_empty())
+        {
+            return;
+        }
+        self.prefetch_lyric_serial += 1;
+        let serial = self.prefetch_lyric_serial;
+        let tx = self.tx.clone();
+        let home = self.paths.home.clone();
+        let direct = self.settings.direct || self.direct_override;
+        if self.pool.execute(move || {
+            let provider = Provider::with_sources(direct, home);
+            let result = provider.lyrics(&track);
+            let _ = tx.send(Event::PreloadLyrics(serial, index, result));
+        }) {
+            self.prefetch_lyric_serial = serial;
+        }
+    }
+    /// Commit a ready successor to the mixer shortly before the current source
+    /// runs dry. Earlier edits are still cancellable before this window;
+    /// once queued, cancellation rebuilds the current output at the next tick.
+    fn queue_gapless_when_ready(&mut self) {
+        if self.player.null
+            || self.phase != "playing"
+            || self.boss
+            || self.queued_next.is_some()
+            || !self.settings.gapless
+        {
+            return;
+        }
+        let remaining = self.player.duration() - self.player.position();
+        if remaining > 0.35 {
+            return;
+        }
+        let Some(next) = self.next_track_index() else {
+            return;
+        };
+        let Some(preloaded) = self.preloaded.as_ref() else {
+            return;
+        };
+        if preloaded.index != next {
+            return;
+        }
+        let preloaded = self.preloaded.take().expect("checked above");
+        let prepared_cancel = preloaded.prepared.cancellation();
+        let finish = QueuedNext {
+            index: preloaded.index,
+            quality: preloaded.quality,
+            source: preloaded.source,
+            audio_input: preloaded.audio_input,
+            prepared_cancel,
+            cache: preloaded.cache,
+            lyrics: preloaded.lyrics,
+        };
+        match self.player.append_gapless(preloaded.prepared) {
+            Ok(()) => self.queued_next = Some(finish),
+            Err(error) => {
+                finish.prepared_cancel.store(true, Ordering::Relaxed);
+                if let Some(path) = finish.cache {
+                    let _ = fs::remove_file(path);
+                }
+                self.preload_blocked = true;
+                eprintln!("无法排队下一首音频：{error}");
+            }
+        }
+    }
+    /// Called when the mixer reports its first request for the queued source.
+    /// Metadata, history, lyrics, shuffle state and the persisted cursor all
+    /// switch together without touching the output stream.
+    fn finish_queued_transition(&mut self) {
+        let Some(next) = self.queued_next.take() else {
+            return;
+        };
+        if let Some(old_cache) = self.cache.take() {
+            let _ = fs::remove_file(old_cache);
+        }
+        if self.settings.mode == "shuffle" && self.queue.len() > 1 {
+            let _ = self.shuffle.next(self.queue.len(), self.index);
+        }
+        self.source_failures.clear();
+        self.stream_retries = 0;
+        self.current_source = next.source;
+        self.rejected_sources.clear();
+        self.index = next.index;
+        self.requested_quality = self.settings.quality.clone();
+        self.quality = next.quality;
+        self.received = 0;
+        self.total = 0;
+        self.retry_attempt = 1;
+        self.generation += 1;
+        self.cancelled = next.prepared_cancel;
+        self.audio_input = Some(next.audio_input);
+        self.cache = next.cache;
+        self.prepare_cancelled = Arc::new(AtomicBool::new(false));
+        self.error = None;
+        self.phase = "playing".into();
+        self.pause_after_load = false;
+        let track = self.current().cloned();
+        if let Some(track) = &track {
+            let _ = self.store.played(track);
+        }
+        let provided = next.lyrics.or_else(|| {
+            self.prefetched_lyrics
+                .as_ref()
+                .filter(|(id, _)| track.as_ref().is_some_and(|t| &t.id == id))
+                .map(|(_, text)| text.clone())
+        });
+        if let Some(text) = provided {
+            if let Some(track) = &track {
+                let _ = self.store.save_lyric(&track.id, &text);
+            }
+            self.lyric_lines = lyrics::parse(&text);
+            self.replace_lyrics(text);
+            self.lyric_status = "ready".into();
+            self.lyric_error.clear();
+        } else {
+            let saved = track
+                .as_ref()
+                .and_then(|track| self.store.lyric(&track.id).ok())
+                .unwrap_or_default();
+            self.lyric_lines = lyrics::parse(&saved);
+            if self.lyric_lines.is_empty() {
+                self.replace_lyrics(String::new());
+                self.start_lyrics();
+            } else {
+                self.replace_lyrics(saved);
+                self.lyric_status = "ready".into();
+                self.lyric_error.clear();
+            }
+        }
+        let _ = self.persist_index();
+    }
     fn apply_preloaded(&mut self, preloaded: PreloadedTrack) -> Result<()> {
         if let Some(old_cache) = self.cache.take() {
             let _ = fs::remove_file(old_cache);
@@ -991,7 +1176,7 @@ impl Service {
                 self.phase = if paused { "paused" } else { "playing" }.into();
                 self.pause_after_load = false;
                 self.error = None;
-                self.persist()?;
+                self.persist_index()?;
             }
             Err(error) => self.playback_failed(error),
         }
@@ -1227,7 +1412,7 @@ impl Service {
         }
     }
     fn cancel_seek(&mut self, message: &str) {
-        if let Some((_, reply)) = self.pending_seek.take() {
+        if let Some((_, reply, _)) = self.pending_seek.take() {
             self.seek_cancelled.store(true, Ordering::Relaxed);
             self.seek_serial += 1;
             let _ = reply.send(Err(Error::coded("cancelled", message)));
@@ -1243,7 +1428,7 @@ impl Service {
                 .as_str()
                 .is_some_and(|id| self.current().map(|t| t.id.as_str()) != Some(id))
             {
-                let _ = reply.send(Ok(serde_json::to_value(self.status())?));
+                let _ = reply.send(self.reply_for(&request));
                 return Ok(());
             }
             let relative = request["op"] == "seek";
@@ -1271,7 +1456,11 @@ impl Service {
             let serial = self.seek_serial;
             let generation = self.generation;
             let tx = self.tx.clone();
-            self.pending_seek = Some((Instant::now() + Duration::from_secs(10), reply.clone()));
+            self.pending_seek = Some((
+                Instant::now() + Duration::from_secs(10),
+                reply.clone(),
+                request["reply"].as_str() == Some("light"),
+            ));
             let null = self.player.null;
             if !self.pool.execute(move || {
                 let result = input.prepare(&track, position, cancelled, null);
@@ -1354,10 +1543,21 @@ impl Service {
         if self
             .pending_seek
             .as_ref()
-            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            .is_some_and(|(deadline, _, _)| Instant::now() >= *deadline)
         {
             self.cancel_seek("等待跳转位置缓冲超时，请稍后重试");
         }
+        if let Some(paused) = self.pending_restart.take() {
+            let quality = self.settings.quality.clone();
+            if let Err(error) = self.begin_paused(self.index, quality, paused) {
+                self.playback_failed(error);
+            }
+            return;
+        }
+        if self.player.take_gapless_boundary() {
+            self.finish_queued_transition();
+        }
+        self.queue_gapless_when_ready();
         if !self.player.null
             && self.phase == "playing"
             && self.last_device_check.elapsed() >= Duration::from_millis(500)
@@ -1881,6 +2081,7 @@ impl Service {
                     self.store.remember(&tracks)?;
                     self.queue = tracks;
                     self.bump_queue();
+                    self.persist()?;
                 }
                 self.boss_previous_phase = None;
                 self.direct_override = request["direct"].as_bool().unwrap_or(false);
@@ -1913,7 +2114,7 @@ impl Service {
                     if op == "pause" {
                         self.boss_previous_phase = None;
                     }
-                    return Ok(serde_json::to_value(self.status())?);
+                    return self.reply_for(&request);
                 }
                 if self.phase == "loading" && op == "resume" {
                     // Resume may arrive while a paused track is being retried
@@ -2228,7 +2429,7 @@ impl Service {
                     !self.boss
                 };
                 if target == self.boss {
-                    return Ok(serde_json::to_value(self.status())?);
+                    return self.reply_for(&request);
                 }
                 self.boss = target;
                 if self.boss {
@@ -2312,7 +2513,7 @@ impl Service {
         if from_widget {
             Ok(self.lyrics_snapshot())
         } else {
-            Ok(serde_json::to_value(self.status())?)
+            self.reply_for(&request)
         }
     }
     fn event(&mut self, event: Event) {
@@ -2442,7 +2643,7 @@ impl Service {
                 if generation != self.generation || serial != self.seek_serial {
                     return;
                 }
-                let Some((_, reply)) = self.pending_seek.take() else {
+                let Some((_, reply, light)) = self.pending_seek.take() else {
                     return;
                 };
                 // Once applied, the source owns this token. Future seeks cancel
@@ -2460,7 +2661,13 @@ impl Service {
                         }
                         Ok(())
                     })
-                    .and_then(|()| Ok(serde_json::to_value(self.status())?));
+                    .and_then(|()| {
+                        if light {
+                            Ok(serde_json::to_value(self.light_status(false))?)
+                        } else {
+                            Ok(serde_json::to_value(self.status())?)
+                        }
+                    });
                 let _ = reply.send(result);
             }
             Event::Lyrics(generation, serial, result) => {
@@ -2605,12 +2812,42 @@ impl Service {
                 self.preload = None;
                 self.preload_blocked = result.is_err();
                 if let Ok(preloaded) = result {
+                    let needs_lyrics = preloaded.lyrics.is_none();
+                    let lyric_index = preloaded.index;
                     if let Some(old) = self.preloaded.take() {
                         if let Some(path) = old.cache {
                             let _ = fs::remove_file(path);
                         }
                     }
                     self.preloaded = Some(preloaded);
+                    if needs_lyrics {
+                        self.prefetch_lyrics_for(lyric_index);
+                    }
+                }
+            }
+            Event::PreloadLyrics(serial, index, result) => {
+                if serial != self.prefetch_lyric_serial {
+                    return;
+                }
+                let Ok(text) = result else {
+                    return;
+                };
+                if text.trim().is_empty() {
+                    return;
+                }
+                let Some(track) = self.queue.get(index).cloned() else {
+                    return;
+                };
+                if self.index == index && self.current().is_some_and(|t| t.id == track.id) {
+                    if self.lyric_status == "loading" || self.lyric_status == "error" {
+                        let _ = self.store.save_lyric(&track.id, &text);
+                        self.lyric_lines = lyrics::parse(&text);
+                        self.replace_lyrics(text);
+                        self.lyric_status = "ready".into();
+                        self.lyric_error.clear();
+                    }
+                } else {
+                    self.prefetched_lyrics = Some((track.id, text));
                 }
             }
         }
@@ -4184,6 +4421,92 @@ mod playback_tests {
         assert_eq!(h.service.phase, "playing");
     }
 
+    #[test]
+    fn control_replies_are_opt_in_lightweight_and_core_schemas_stay_in_parity() {
+        let mut h = Harness::new("list");
+        let tracks = vec![
+            h.track("light-command-1", true),
+            h.track("light-command-2", true),
+        ];
+        let full = h
+            .service
+            .dispatch(json!({"op":"play","tracks":tracks,"index":1}))
+            .unwrap();
+        assert!(full["queue"].is_array());
+        assert!(full.get("lyrics").is_some());
+        let light = h
+            .service
+            .dispatch(json!({"op":"volume_delta","delta":-3,"reply":"light"}))
+            .unwrap();
+        assert_eq!(light["volume"], h.service.settings.volume);
+        assert!(light.get("queue").is_none());
+        assert!(light.get("downloads").is_none());
+        assert!(light.get("lyrics").is_none());
+        // Compatibility default: clients that do not opt into `reply=light`
+        // continue receiving the complete status object.
+        let legacy = h
+            .service
+            .dispatch(json!({"op":"volume_delta","delta":3}))
+            .unwrap();
+        assert!(legacy["queue"].is_array());
+        h.service.stop();
+
+        let full = serde_json::to_value(Status::default()).unwrap();
+        let light = serde_json::to_value(LightStatus::default()).unwrap();
+        let heavy = ["queue", "lyrics", "downloads"];
+        let light_only = [
+            "lyrics",
+            "downloads_count",
+            "downloads_pending",
+            "queue_length",
+        ];
+        let mut full_keys: Vec<_> = full
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| !heavy.contains(&key.as_str()))
+            .collect();
+        let mut light_keys: Vec<_> = light
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| !light_only.contains(&key.as_str()))
+            .collect();
+        full_keys.sort();
+        light_keys.sort();
+        assert_eq!(full_keys, light_keys);
+    }
+    #[test]
+    fn queue_cursor_updates_do_not_rewrite_track_payload() {
+        let mut h = Harness::new("list");
+        let tracks = vec![h.track("cursor-1", true), h.track("cursor-2", true)];
+        h.service
+            .dispatch(json!({"op":"play","tracks":tracks,"index":0}))
+            .unwrap();
+        h.pump("playing");
+        let saved_tracks = h
+            .service
+            .store
+            .load::<Value>("queue.tracks")
+            .unwrap()
+            .map(|value| value.to_string());
+        assert!(saved_tracks.is_some());
+        assert!(h.service.store.load::<Value>("queue").unwrap().is_none());
+        let original = saved_tracks.unwrap();
+        h.service
+            .begin_paused(1, h.service.settings.quality.clone(), true)
+            .unwrap();
+        h.pump("paused");
+        let after = h
+            .service
+            .store
+            .load::<Value>("queue.tracks")
+            .unwrap()
+            .map(|value| value.to_string());
+        assert_eq!(after.as_deref(), Some(original.as_str()));
+        assert_eq!(h.service.store.load::<i64>("queue.index").unwrap(), Some(1));
+        assert_eq!(h.service.store.load_queue().unwrap().1, 1);
+    }
     #[test]
     fn light_snapshot_stays_small_and_revisions_track_heavy_sections() {
         let mut h = Harness::new("list");

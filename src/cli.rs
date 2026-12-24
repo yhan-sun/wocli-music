@@ -1053,12 +1053,8 @@ pub fn run(raw: Vec<String>) -> Result<()> {
                 }
                 "list" => {
                     ipc::request(&paths, json!({"op":"status"}), false)?.unwrap_or_else(|| {
-                        let saved = store
-                            .load::<Value>("queue")
-                            .ok()
-                            .flatten()
-                            .unwrap_or(json!({"tracks":[],"index":0}));
-                        json!({"queue":saved["tracks"],"index":saved["index"]})
+                        let (tracks, index) = store.load_queue().unwrap_or_default();
+                        json!({"queue":tracks,"index":index})
                     })
                 }
                 _ => return Err(Error::new("未知队列操作")),

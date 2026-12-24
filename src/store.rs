@@ -1,6 +1,7 @@
 use crate::model::{Error, Result, Settings, Track, MODES, QUALITIES};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -158,9 +159,46 @@ impl Store {
             CREATE TABLE IF NOT EXISTS lyrics (id TEXT PRIMARY KEY,text TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_imports (name TEXT PRIMARY KEY,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_backups (id INTEGER PRIMARY KEY,name TEXT NOT NULL,data TEXT NOT NULL,created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS track_search (id TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,search_text TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_history_id_played ON history(id, played);
             CREATE INDEX IF NOT EXISTS idx_favorites_added ON favorites(added);
             CREATE INDEX IF NOT EXISTS idx_members_name_position ON members(name, position);")?;
+        let has_fts: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_fts {
+            // One-time migration of pre-0.4.19 libraries. Keeping the
+            // materialized search row separate preserves the public two-column
+            // tracks schema used by existing tooling and older binaries.
+            db.execute_batch(
+                "INSERT OR IGNORE INTO track_search(id,title,artist,search_text)
+                 SELECT id,
+                        COALESCE(json_extract(data,'$.title'),''),
+                        COALESCE(json_extract(data,'$.artist'),''),
+                        lower(COALESCE(json_extract(data,'$.title'),'') || ' ' || COALESCE(json_extract(data,'$.artist'),''))
+                 FROM tracks;
+                 CREATE VIRTUAL TABLE tracks_fts USING fts5(search_text, content='track_search', content_rowid='rowid', tokenize='trigram');
+                 CREATE TRIGGER tracks_fts_ai AFTER INSERT ON track_search BEGIN
+                   INSERT INTO tracks_fts(rowid,search_text) VALUES(new.rowid,new.search_text);
+                 END;
+                 CREATE TRIGGER tracks_fts_ad AFTER DELETE ON track_search BEGIN
+                   INSERT INTO tracks_fts(tracks_fts,rowid,search_text) VALUES('delete',old.rowid,old.search_text);
+                 END;
+                 CREATE TRIGGER tracks_search_ai AFTER INSERT ON tracks BEGIN
+                   INSERT INTO track_search(id,title,artist,search_text)
+                   VALUES(new.id,
+                          COALESCE(json_extract(new.data,'$.title'),''),
+                          COALESCE(json_extract(new.data,'$.artist'),''),
+                          lower(COALESCE(json_extract(new.data,'$.title'),'') || ' ' || COALESCE(json_extract(new.data,'$.artist'),'')));
+                 END;
+                 CREATE TRIGGER tracks_search_ad AFTER DELETE ON tracks BEGIN
+                   DELETE FROM track_search WHERE id=old.id;
+                 END;
+                 INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');",
+            )?;
+        }
         Ok(Self { db })
     }
     pub fn search_local(
@@ -169,15 +207,37 @@ impl Store {
         page: usize,
         limit: usize,
     ) -> Result<(usize, Vec<Track>)> {
-        let filter = "FROM tracks WHERE instr(lower(json_extract(data,'$.title') || ' ' || coalesce(json_extract(data,'$.artist'),'')),lower(?1)) > 0";
+        let keyword = keyword.to_lowercase();
+        // Trigram FTS covers normal length queries (including CJK); one- or
+        // two-character queries still use the materialized column directly.
+        if keyword.chars().count() >= 3 {
+            let query = format!("\"{}\"", keyword.replace('"', "\"\""));
+            let total: i64 = self.db.query_row(
+                "SELECT count(*) FROM tracks_fts WHERE tracks_fts MATCH ?1",
+                [&query],
+                |row| row.get(0),
+            )?;
+            let total = total.max(0) as usize;
+            let offset = page.saturating_mul(limit).min(total);
+            let rows = self.tracks(
+                "SELECT t.data FROM tracks_fts
+                 JOIN track_search s ON s.rowid=tracks_fts.rowid
+                 JOIN tracks t ON t.id=s.id
+                 WHERE tracks_fts MATCH ?1 ORDER BY s.rowid DESC LIMIT ?2 OFFSET ?3",
+                &[&query, &limit, &offset],
+            )?;
+            return Ok((total, rows));
+        }
+        let filter =
+            "FROM track_search s JOIN tracks t ON t.id=s.id WHERE instr(s.search_text,?1) > 0";
         let total = self
             .db
-            .query_row(&format!("SELECT count(*) {filter}"), [keyword], |row| {
+            .query_row(&format!("SELECT count(*) {filter}"), [&keyword], |row| {
                 row.get(0)
             })?;
         let offset = page.saturating_mul(limit).min(total);
         let rows = self.tracks(
-            &format!("SELECT data {filter} ORDER BY rowid DESC LIMIT ?2 OFFSET ?3"),
+            &format!("SELECT t.data {filter} ORDER BY s.rowid DESC LIMIT ?2 OFFSET ?3"),
             &[&keyword, &limit, &offset],
         )?;
         Ok((total, rows))
@@ -185,8 +245,11 @@ impl Store {
     pub fn remember(&self, tracks: &[Track]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         for track in tracks {
+            // DELETE + INSERT refreshes the search/FTS rows through triggers
+            // and preserves the historical "recently remembered first" order.
+            tx.execute("DELETE FROM tracks WHERE id=?", [&track.id])?;
             tx.execute(
-                "INSERT OR REPLACE INTO tracks VALUES (?,?)",
+                "INSERT INTO tracks VALUES (?,?)",
                 params![track.id, serde_json::to_string(track)?],
             )?;
         }
@@ -215,6 +278,40 @@ impl Store {
             .optional()?;
         raw.map(|v| serde_json::from_str(&v).map_err(Into::into))
             .transpose()
+    }
+    /// Load the queue from the split v0.4.19 layout, falling back to the
+    /// monolithic v0.4.18 `queue` value for an uninterrupted upgrade.
+    pub fn load_queue(&self) -> Result<(Vec<Track>, i64)> {
+        let legacy = self.load::<Value>("queue")?;
+        let tracks = match self.load::<Vec<Track>>("queue.tracks")? {
+            Some(tracks) => tracks,
+            None => legacy
+                .as_ref()
+                .and_then(|value| serde_json::from_value(value["tracks"].clone()).ok())
+                .unwrap_or_default(),
+        };
+        let index = self
+            .load::<i64>("queue.index")?
+            .or_else(|| legacy.as_ref().and_then(|value| value["index"].as_i64()))
+            .unwrap_or(0);
+        Ok((tracks, index))
+    }
+    pub fn save_queue(&self, tracks: &[Track], index: usize) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO state VALUES ('queue.tracks',?)",
+            params![serde_json::to_string(tracks)?],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO state VALUES ('queue.index',?)",
+            params![serde_json::to_string(&(index as i64))?],
+        )?;
+        tx.execute("DELETE FROM state WHERE key='queue'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn save_queue_index(&self, index: usize) -> Result<()> {
+        self.save("queue.index", &(index as i64))
     }
     fn tracks(&self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Track>> {
         let mut stmt = self.db.prepare(sql)?;
@@ -351,5 +448,75 @@ impl Store {
         self.db
             .execute("INSERT OR REPLACE INTO lyrics VALUES (?,?)", [id, text])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use super::*;
+    fn track(id: &str, title: &str, artist: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            ..Track::default()
+        }
+    }
+    #[test]
+    fn materialized_and_trigram_search_migrate_and_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths {
+            home: home.clone(),
+            runtime: dir.path().join("run"),
+        };
+        // Simulate a v0.4.18 library: only id/data existed before opening.
+        let legacy = Connection::open(home.join("library.sqlite3")).unwrap();
+        legacy
+            .execute_batch("CREATE TABLE tracks (id TEXT PRIMARY KEY, data TEXT NOT NULL);")
+            .unwrap();
+        let old = track("kuwo:1", "Night 旅程测试", "Example Artist");
+        legacy
+            .execute(
+                "INSERT INTO tracks VALUES (?,?)",
+                params![old.id, serde_json::to_string(&old).unwrap()],
+            )
+            .unwrap();
+        drop(legacy);
+        let store = Store::open(&paths).unwrap();
+        let (total, found) = store.search_local("旅程测", 0, 20).unwrap();
+        assert_eq!((total, found.len()), (1, 1));
+        assert_eq!(found[0].id, "kuwo:1");
+        assert_eq!(store.search_local("example", 0, 20).unwrap().0, 1);
+        // Short queries use the materialized column fallback.
+        assert_eq!(store.search_local("旅", 0, 20).unwrap().0, 1);
+        let newer = track("kuwo:2", "新的歌曲", "歌手");
+        let renamed = track("kuwo:1", "已改名", "新歌手");
+        store.remember(&[newer, renamed]).unwrap();
+        let (_, found) = store.search_local("已改", 0, 20).unwrap();
+        assert_eq!(found[0].title, "已改名");
+        assert_eq!(store.search_local("night", 0, 20).unwrap().0, 0);
+    }
+    #[test]
+    fn queue_split_roundtrips_and_reads_legacy_monolith() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: dir.path().join("data"),
+            runtime: dir.path().join("run"),
+        };
+        fs::create_dir_all(&paths.home).unwrap();
+        let store = Store::open(&paths).unwrap();
+        let tracks = vec![track("a", "A", ""), track("b", "B", "")];
+        store
+            .save("queue", &serde_json::json!({"tracks":tracks,"index":1}))
+            .unwrap();
+        assert_eq!(store.load_queue().unwrap().0.len(), 2);
+        assert_eq!(store.load_queue().unwrap().1, 1);
+        store.save_queue_index(0).unwrap();
+        assert_eq!(store.load_queue().unwrap().1, 0);
+        store.save_queue(&tracks[..1], 0).unwrap();
+        assert!(store.load::<Value>("queue").unwrap().is_none());
+        assert_eq!(store.load_queue().unwrap().0[0].id, "a");
     }
 }

@@ -4,7 +4,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -18,16 +18,25 @@ const EDGES: [f32; BANDS + 1] = [45., 115., 230., 460., 900., 1700., 2800., 4200
 pub(super) struct Spectrum {
     pub enabled: AtomicBool,
     levels: [AtomicU32; BANDS],
+    wake: Condvar,
+    gate: Mutex<()>,
 }
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
             levels: std::array::from_fn(|_| AtomicU32::new(0)),
+            wake: Condvar::new(),
+            gate: Mutex::new(()),
         }
     }
 }
 impl Spectrum {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        let _guard = self.gate.lock().unwrap();
+        self.wake.notify_all();
+    }
     pub fn levels(&self) -> [f32; BANDS] {
         std::array::from_fn(|i| f32::from_bits(self.levels[i].load(Ordering::Relaxed)))
     }
@@ -149,7 +158,15 @@ fn analyze(mut consumer: Consumer<f32>, state: Arc<Spectrum>, rate: f32) {
             for level in &state.levels {
                 level.store(0, Ordering::Relaxed);
             }
-            thread::sleep(Duration::from_millis(50));
+            // Sleep until visualization is explicitly enabled. The bounded
+            // wait also notices source abandonment without a busy poll loop.
+            let guard = state.gate.lock().unwrap();
+            if !state.enabled.load(Ordering::Acquire) && !consumer.is_abandoned() {
+                let _ = state
+                    .wake
+                    .wait_timeout(guard, Duration::from_millis(250))
+                    .unwrap();
+            }
             continue;
         }
         while let Ok(sample) = consumer.pop() {

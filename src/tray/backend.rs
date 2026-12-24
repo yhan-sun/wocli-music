@@ -36,11 +36,13 @@ impl Backend {
         let latest = Arc::new(Mutex::new(None));
         let output = latest.clone();
         thread::spawn(move || {
-            let mut next = json!({"op":"status_light", "lyrics": true});
+            let mut lyrics_cache: Option<(String, u64, String)> = None;
+            let mut next = json!({"op":"status_light"});
             loop {
                 let started = Instant::now();
                 let quit = next["op"] == "shutdown";
                 let result = request_command(&mut request, next);
+                let result = hydrate_cached_lyrics(&mut request, &mut lyrics_cache, result);
                 if let Err(error) = &result {
                     eprintln!("托盘后台请求失败：{error}");
                 }
@@ -64,7 +66,7 @@ impl Backend {
                 next = match receiver.recv_timeout(POLL_INTERVAL) {
                     Ok(command) => command,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        json!({"op":"status_light", "lyrics": true})
+                        json!({"op":"status_light"})
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
@@ -73,14 +75,65 @@ impl Backend {
         Self { commands, latest }
     }
 
-    pub fn send(&self, value: Value) -> bool {
+    pub fn send(&self, mut value: Value) -> bool {
         // Bound both memory and repeated media-key actions during an outage.
+        if value.get("reply").is_none() {
+            value["reply"] = json!("light");
+        }
+        if value.get("lyrics").is_none() {
+            value["lyrics"] = json!(true);
+        }
         self.commands.try_send(value).is_ok()
     }
 
     pub fn take_update(&self) -> Option<Update> {
         self.latest.lock().unwrap().take()
     }
+}
+
+/// Poll scalar state on every tick, but transfer LRC text only when its
+/// revision changes. The tray UI still receives a complete `lyrics` field.
+fn hydrate_cached_lyrics(
+    request: &mut impl FnMut(Value, bool) -> Result<Option<Value>>,
+    cache: &mut Option<(String, u64, String)>,
+    result: Result<Option<Value>>,
+) -> Result<Option<Value>> {
+    let Ok(Some(mut value)) = result else {
+        if result.is_ok() {
+            *cache = None;
+        }
+        return result;
+    };
+    if let Some(text) = value["lyrics"].as_str() {
+        if let (Some(session), Some(revision)) =
+            (value["session"].as_str(), value["lyrics_revision"].as_u64())
+        {
+            *cache = Some((session.to_string(), revision, text.to_string()));
+        }
+        return Ok(Some(value));
+    }
+    let Some(revision) = value["lyrics_revision"].as_u64() else {
+        // Status for an older daemon or a shutdown/error response: pass it
+        // through rather than inventing a lyrics field.
+        return Ok(Some(value));
+    };
+    let session = value["session"].as_str().unwrap_or_default().to_string();
+    if let Some((cached_session, cached_revision, text)) = cache.as_ref() {
+        if *cached_session == session && *cached_revision == revision {
+            value["lyrics"] = json!(text);
+            return Ok(Some(value));
+        }
+    }
+    // A track or lyric status changed: fetch the text once, immediately.
+    if let Ok(Some(full)) = request(json!({"op":"status_light","lyrics":true}), false) {
+        if let Some(text) = full["lyrics"].as_str() {
+            if let Some(full_revision) = full["lyrics_revision"].as_u64() {
+                *cache = Some((session, full_revision, text.to_string()));
+            }
+            value["lyrics"] = json!(text);
+        }
+    }
+    Ok(Some(value))
 }
 
 fn request_command(
@@ -118,6 +171,12 @@ fn request_command(
         command["op"].as_str(),
         Some("status" | "status_light" | "shutdown")
     );
+    if command.get("reply").is_none() {
+        command["reply"] = json!("light");
+    }
+    if command.get("lyrics").is_none() {
+        command["lyrics"] = json!(true);
+    }
     request(command, autostart)
 }
 
